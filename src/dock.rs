@@ -22,6 +22,8 @@ use crate::{
     win::{
         shell::{App, Event, Shell},
         surface::Layers,
+        system::{Status, System},
+        tray::{Marks, Tray, TrayIcon},
     },
 };
 
@@ -39,6 +41,8 @@ const MAX_RELEASE: f32 = 6.0;
 
 pub struct DockView {
     shell: Shell,
+    tray: Tray,
+    system: System,
     events: Sender<Event>,
     layers: Option<Layers>,
     config: Config,
@@ -99,6 +103,8 @@ struct Item {
 impl DockView {
     pub fn new(
         shell: Shell,
+        tray: Tray,
+        system: System,
         events: Sender<Event>,
         config: Config,
         plays: bool,
@@ -106,6 +112,8 @@ impl DockView {
     ) -> Self {
         Self {
             shell,
+            tray,
+            system,
             events,
             layers: None,
             config,
@@ -147,6 +155,22 @@ impl DockView {
 
     pub fn set_foreground(&mut self, window: isize, cx: &mut Context<Self>) {
         self.foreground = window;
+        cx.notify();
+    }
+
+    pub fn set_tray(&mut self, _icons: &[TrayIcon], cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    pub fn set_marks(&mut self, _marks: &Marks, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    pub fn set_status(&mut self, _status: &Status, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    pub fn set_start_menu(&mut self, _open: bool, cx: &mut Context<Self>) {
         cx.notify();
     }
 

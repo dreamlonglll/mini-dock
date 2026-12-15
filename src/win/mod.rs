@@ -6,8 +6,14 @@ mod live;
 pub mod monitor;
 pub mod shell;
 pub mod surface;
+pub mod system;
+pub mod taskbar;
+pub mod tray;
 
-use std::ffi::c_void;
+use std::{
+    ffi::c_void,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+};
 
 use windows::{
     Win32::{
@@ -21,7 +27,7 @@ use windows::{
             SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
         },
     },
-    core::{BOOL, s, w},
+    core::{BOOL, HSTRING, s, w},
 };
 
 /// Windows“设置 > 辅助功能 > 视觉效果 > 动画效果”的当前值。读不到按开启处理。
@@ -40,10 +46,17 @@ pub fn system_animations_enabled() -> bool {
 }
 
 /// 抢到单实例锁时返回句柄（进程存活期间不能释放），已有实例在跑时返回 `None`。
+/// 用 `MINI_DOCK_CONFIG_DIR` 隔离出来的测试实例各用各的锁，不和用户正在用的那个抢。
 pub fn single_instance() -> windows::core::Result<Option<HANDLE>> {
-    // SAFETY: 参数都是常量；GetLastError 紧跟在 CreateMutexW 之后
+    let mut name = String::from("Local\\mini-dock");
+    if let Some(dir) = std::env::var_os("MINI_DOCK_CONFIG_DIR") {
+        let mut hasher = DefaultHasher::new();
+        dir.hash(&mut hasher);
+        name += &format!("-{:x}", hasher.finish());
+    }
+    // SAFETY: 名字在调用期间有效；GetLastError 紧跟在 CreateMutexW 之后
     unsafe {
-        let mutex = CreateMutexW(None, false, w!("Local\\mini-dock"))?;
+        let mutex = CreateMutexW(None, false, &HSTRING::from(name))?;
         Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(mutex))
     }
 }

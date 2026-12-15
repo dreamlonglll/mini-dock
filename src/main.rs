@@ -31,6 +31,9 @@ use win::{
     monitor::{self, Monitor},
     shell::{self, Event, Shell},
     surface::{self, Frame, Layers, LayersHandle},
+    system::{Status, System},
+    taskbar::Taskbar,
+    tray::{Marks, Tray, TrayIcon},
 };
 
 fn main() -> Result<()> {
@@ -52,7 +55,11 @@ fn main() -> Result<()> {
     let order = Order::load(dir.join("order.txt"));
 
     let (events, inbox) = flume::unbounded();
+    let mut taskbar = Taskbar::new()?;
+    taskbar.set_hidden(config.dock.hide_taskbar);
     let shell = Shell::start(events.clone())?;
+    let tray = Tray::start(events.clone())?;
+    let system = System::start(events.clone())?;
 
     gpui::application()
         .with_assets(gpui::assets::Assets)
@@ -62,6 +69,9 @@ fn main() -> Result<()> {
             cx.spawn(async move |cx| {
                 let mut docks = Docks {
                     shell,
+                    tray,
+                    system,
+                    taskbar,
                     config,
                     config_path,
                     revision: 0,
@@ -70,6 +80,10 @@ fn main() -> Result<()> {
                     order,
                     apps: Vec::new(),
                     foreground: 0,
+                    tray_icons: Vec::new(),
+                    marks: Marks::new(),
+                    status: Status::default(),
+                    start_menu: false,
                     fullscreen: Vec::new(),
                     open: Vec::new(),
                     settings: None,
@@ -101,6 +115,9 @@ fn init_logging(dir: &Path) -> Result<()> {
 /// 所有屏幕上的 dock，以及它们共用的状态。
 struct Docks {
     shell: Shell,
+    tray: Tray,
+    system: System,
+    taskbar: Taskbar,
     config: Config,
     config_path: PathBuf,
     /// 配置每改一次加一，`saved` 是已经落盘的那一版
@@ -111,6 +128,10 @@ struct Docks {
     /// 按 `order` 排好的
     apps: Vec<shell::App>,
     foreground: isize,
+    tray_icons: Vec<TrayIcon>,
+    marks: Marks,
+    status: Status,
+    start_menu: bool,
     fullscreen: Vec<isize>,
     open: Vec<(Monitor, WindowHandle<DockView>)>,
     settings: Option<WindowHandle<gpui::component::Root>>,
@@ -137,6 +158,24 @@ impl Docks {
                 Event::Fullscreen(monitors) => {
                     self.fullscreen = monitors;
                     self.update_visibility(cx);
+                }
+                Event::Tray(icons) => {
+                    self.tray_icons = icons;
+                    self.each(cx, |view, docks, cx| view.set_tray(&docks.tray_icons, cx));
+                }
+                Event::Marks(marks) => {
+                    self.marks = marks;
+                    self.each(cx, |view, docks, cx| view.set_marks(&docks.marks, cx));
+                }
+                Event::Status(status) => {
+                    self.status = status;
+                    self.each(cx, |view, docks, cx| view.set_status(&docks.status, cx));
+                }
+                Event::StartMenu(open) => {
+                    self.start_menu = open;
+                    self.each(cx, |view, docks, cx| {
+                        view.set_start_menu(docks.start_menu, cx);
+                    });
                 }
                 Event::Redraw => self.each(cx, |_, _, cx| cx.notify()),
                 Event::Relayout => {
@@ -174,6 +213,7 @@ impl Docks {
     fn apply(&mut self, config: Config, cx: &AsyncApp) {
         let rebuild = config.dock.monitors != self.config.dock.monitors;
         self.config = config;
+        self.taskbar.set_hidden(self.config.dock.hide_taskbar);
         if rebuild {
             self.rebuild(cx);
         } else {
@@ -307,6 +347,10 @@ impl Docks {
         }
         self.each(cx, |view, docks, cx| {
             view.set_foreground(docks.foreground, cx);
+            view.set_tray(&docks.tray_icons, cx);
+            view.set_marks(&docks.marks, cx);
+            view.set_status(&docks.status, cx);
+            view.set_start_menu(docks.start_menu, cx);
             if !docks.apps.is_empty() {
                 view.set_apps(&docks.apps, cx);
             }
@@ -335,6 +379,8 @@ impl Docks {
     ) -> Result<WindowHandle<DockView>> {
         let view = DockView::new(
             self.shell.clone(),
+            self.tray.clone(),
+            self.system.clone(),
             self.events.clone(),
             self.config.clone(),
             plays,

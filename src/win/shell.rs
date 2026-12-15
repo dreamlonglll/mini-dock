@@ -42,10 +42,12 @@ use windows::{
 use super::{
     icons, live,
     monitor::{self, Monitor},
+    system::Status,
+    tray::{Marks, TrayIcon},
 };
 use crate::config::Config;
 
-/// Shell 线程和窗口过程发给主循环的事件。
+/// 各个后台线程和窗口过程发给主循环的事件。
 #[derive(Debug)]
 pub enum Event {
     /// 正在运行的应用有变化
@@ -54,6 +56,14 @@ pub enum Event {
     Foreground(isize),
     /// 这些屏幕正被全屏程序占着（HMONITOR）
     Fullscreen(Vec<isize>),
+    /// 托盘图标有变化，按显示顺序排好
+    Tray(Vec<TrayIcon>),
+    /// 角标或请求注意有变化
+    Marks(Marks),
+    /// 时钟、网络、音量或电量有变化
+    Status(Status),
+    /// 开始菜单打开或关上了
+    StartMenu(bool),
     /// 窗口层的状态变了（鼠标离开、系统外观改变），需要重画
     Redraw,
     /// 屏幕或工作区变了，需要重新摆放

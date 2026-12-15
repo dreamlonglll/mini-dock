@@ -64,6 +64,8 @@ pub struct Dock {
     pub gap: f32,
     pub monitors: Monitors,
     pub backdrop: Backdrop,
+    /// 运行时把原生任务栏藏起来
+    pub hide_taskbar: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -100,6 +102,7 @@ impl Default for Dock {
             gap: 8.0,
             monitors: Monitors::All,
             backdrop: Backdrop::Liquid,
+            hide_taskbar: true,
         }
     }
 }
