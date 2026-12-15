@@ -6,7 +6,7 @@
 //! - 不能和主进程同名，否则按名字结束程序会带上它。见 [`alias`]。
 
 use std::{
-    os::windows::process::CommandExt as _,
+    os::windows::{io::AsRawHandle as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ use windows::{
 };
 
 use super::native::{self, Record};
-use crate::win::{self, listen};
+use crate::win::{self, listen, shell};
 
 /// 中间进程和守护进程的第一个参数，后面都跟着主进程的进程号和创建时间
 const LAUNCH: &str = "--guard-launch";
@@ -38,6 +38,11 @@ const GUARD: &str = "--guard";
 
 /// 守护进程活不过这么久，说明有东西拦着它，重起也没用
 const TOO_SHORT: Duration = Duration::from_secs(3);
+/// 守护进程平时几十毫秒就起来，值得等一下：dock 一出来就能按新的工作区摆放。再慢就不陪它了
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// 给守护进程用的名字。前一个占着删不掉时（比如旧版的守护进程还在跑）用后一个
+const ALIASES: [&str; 2] = ["mini-dock-guard.exe", "mini-dock-guard-2.exe"];
 
 /// 主进程手里的守护进程。
 pub struct Guard {
@@ -50,6 +55,8 @@ enum State {
     Absent,
     /// 上一个实例的守护进程还在，正在恢复任务栏
     Previous,
+    /// 中间进程还没把进程号带回来
+    Launching(Child),
     Running(HANDLE, Instant),
 }
 
@@ -61,39 +68,62 @@ impl Guard {
         })
     }
 
-    /// 没有守护进程就起一个。上一个实例的还没忙完时返回假，等 [`Self::handle`] 有动静再来。
+    /// 没有守护进程就起一个。上一个实例的还没忙完，或者新的迟迟没起来时返回假，等 [`Self::handle`] 有动静再来。
+    /// 途中会派发消息。
     pub fn ensure(&mut self) -> Result<bool> {
-        if let State::Running(..) = self.state {
-            return Ok(true);
-        }
-        // SAFETY: 句柄一直有效
-        match unsafe { WaitForSingleObject(self.lock, 0) } {
-            WAIT_TIMEOUT => {
-                self.state = State::Previous;
-                return Ok(false);
+        if let State::Absent = self.state {
+            // SAFETY: 句柄一直有效
+            match unsafe { WaitForSingleObject(self.lock, 0) } {
+                WAIT_TIMEOUT => self.state = State::Previous,
+                WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                    self.release();
+                    self.state = State::Launching(launch()?);
+                    if self.signals_soon() {
+                        self.signaled()?;
+                    } else {
+                        log::warn!("守护进程迟迟没有起来，等它起来再藏任务栏");
+                    }
+                }
+                _ => return Err(windows::core::Error::from_thread().into()),
             }
-            WAIT_OBJECT_0 | WAIT_ABANDONED => self.release(),
-            _ => return Err(windows::core::Error::from_thread().into()),
         }
-        self.state = State::Running(spawn()?, Instant::now());
-        Ok(true)
+        Ok(matches!(self.state, State::Running(..)))
+    }
+
+    /// 等一会儿，看 [`Self::handle`] 有没有动静。等的时候照样处理消息：关机询问、Explorer 的广播都在等我们答复。
+    fn signals_soon(&self) -> bool {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if listen::wait(self.handle(), left.as_millis() as u32) {
+                return true;
+            }
+            if left.is_zero() {
+                return false;
+            }
+        }
     }
 
     /// 消息循环要等的句柄。
     pub fn handle(&self) -> Option<HANDLE> {
-        match self.state {
+        match &self.state {
             State::Absent => None,
             State::Previous => Some(self.lock),
-            State::Running(process, _) => Some(process),
+            State::Launching(launcher) => Some(HANDLE(launcher.as_raw_handle())),
+            State::Running(process, _) => Some(*process),
         }
     }
 
-    /// [`Self::handle`] 有动静了。守护进程刚起来就没了时返回错误。
+    /// [`Self::handle`] 有动静了。守护进程没起来，或者刚起来就没了时返回错误。
     pub fn signaled(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Absent) {
             State::Absent => {}
             // 等到了就归我们占着，让出来给新的守护进程
             State::Previous => self.release(),
+            State::Launching(mut launcher) => {
+                let code = launcher.wait()?.code().unwrap_or_default();
+                self.state = State::Running(find(code as u32)?, Instant::now());
+            }
             State::Running(process, since) => {
                 // SAFETY: 是自己打开的，之后不再用
                 let _ = unsafe { CloseHandle(process) };
@@ -115,33 +145,52 @@ fn lock() -> windows::core::Result<HANDLE> {
     unsafe { CreateMutexW(None, false, &win::instance_name("mini-dock-guard")) }
 }
 
-/// 起一个守着本进程的守护进程。
-fn spawn() -> Result<HANDLE> {
+/// 让中间进程去起一个守着本进程的守护进程。
+fn launch() -> Result<Child> {
     // SAFETY: 当前进程的伪句柄一直有效
     let born = born(unsafe { GetCurrentProcess() }).context("查不到自己的创建时间")?;
     let target = [std::process::id().to_string(), born.to_string()];
-    let launched = detached(&std::env::current_exe()?, LAUNCH, &target)?.wait()?;
-    let process = launched.code().unwrap_or_default() as u32;
-    ensure!(process != 0, "守护进程没有起来");
-    // SAFETY: 句柄由 Guard 收着
-    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process) };
-    log::info!("守护进程是 {process}");
-    handle.context("守护进程一起来就没了")
+    Ok(detached(&std::env::current_exe()?, LAUNCH, &target)?)
+}
+
+/// 中间进程结束了，按它的退出码找到守护进程。
+fn find(code: u32) -> Result<HANDLE> {
+    let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: 句柄由 Guard 收着，不是守护进程就当场关掉
+    unsafe {
+        let process = OpenProcess(access, false, code);
+        let process = process.with_context(|| format!("守护进程没有起来（{code:#x}）"))?;
+        // 中间进程自己出错时，退出码可能碰巧是别人的进程号
+        if !shell::program_path(process).is_some_and(|path| native::is_ours(&path)) {
+            let _ = CloseHandle(process);
+            bail!("守护进程没有起来（{code:#x} 是别的程序）");
+        }
+        log::info!("守护进程是 {code}");
+        Ok(process)
+    }
 }
 
 /// 给自己的 exe 另起一个名字。用硬链接而不是拷贝，版本不会对不上；建不了（比如目录不让写）就还用原来的名字。
 fn alias() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let alias = exe.with_file_name("mini-dock-guard.exe");
-    // 上次留下的可能是旧版本
-    let _ = std::fs::remove_file(&alias);
-    match std::fs::hard_link(&exe, &alias) {
-        Ok(()) => Ok(alias),
-        Err(error) => {
-            log::warn!("守护进程只能和主进程同名：{error}");
-            Ok(exe)
-        }
+    // 用户也可能直接运行了留在那里的别名，不能把正在用的名字删了
+    let is_own = |name: &&str| {
+        exe.file_name()
+            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+    };
+    let aliases = ALIASES.iter().filter(|name| !is_own(name));
+    let aliases: Vec<PathBuf> = aliases.map(|name| exe.with_file_name(name)).collect();
+    for alias in &aliases {
+        // 上次留下的可能是旧版本
+        let _ = std::fs::remove_file(alias);
     }
+    let linked = aliases
+        .into_iter()
+        .find(|alias| std::fs::hard_link(&exe, alias).is_ok());
+    Ok(linked.unwrap_or_else(|| {
+        log::warn!("建不了硬链接，守护进程只能和主进程同名");
+        exe
+    }))
 }
 
 fn detached(exe: &Path, role: &str, target: &[String]) -> std::io::Result<Child> {
@@ -229,8 +278,8 @@ fn recover() -> Result<()> {
     log::warn!("主进程没有恢复任务栏就没了，由守护进程恢复");
     let mut tries = 0;
     while !native::restore(original) {
-        // Explorer 也不在的话一直等到它回来
-        tries += u32::from(native::explorer().is_some());
+        // Explorer 不在或者卡住的话，一直等到它回来
+        tries += u32::from(native::explorer().is_some_and(native::responds));
         if tries == 60 {
             bail!("恢复不了任务栏，下次启动时再试");
         }
@@ -256,4 +305,30 @@ extern "system" fn guard_proc(
     }
     // SAFETY: 原样交给系统
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 退出码不是守护进程的进程号就算没起来() {
+        // 中间进程出错时是 1，panic 时是 101，崩溃时是系统的错误码
+        for code in [0, 1, 101, 0xC000_0005] {
+            assert!(find(code).is_err(), "{code:#x}");
+        }
+        // 碰巧是别的程序的进程号
+        let mut other = Command::new("cmd.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(find(other.id()).is_err());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        // 自己和守护进程在同一个目录里
+        let found = find(std::process::id()).unwrap();
+        // SAFETY: 是上面刚打开的
+        unsafe { CloseHandle(found) }.unwrap();
+    }
 }
