@@ -49,6 +49,10 @@ pub const SWAP: Token = Token::new(0.18, 1.0);
 pub const BLINK: Token = Token::new(0.34, 1.0);
 /// 提示气泡浮现和消失
 pub const BUBBLE: Token = Token::new(0.15, 1.0);
+/// 右键菜单从点击处长出来
+pub const MENU_IN: Token = Token::new(0.20, 1.0);
+/// 右键菜单消失：主意已定，比出现快
+pub const MENU_OUT: Token = Token::new(0.12, 1.0);
 /// dock 从屏幕底边升上来：刚启动，或者全屏程序退出了
 pub const RISE: Token = Token::new(0.36, 1.0);
 /// dock 让出屏幕：要在全屏画面出来之前走完，不留尾巴
@@ -193,8 +197,8 @@ mod tests {
     #[test]
     fn 高频动作无回弹且够快() {
         for token in [
-            HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR, TINT, UNROLL, SWAP, BUBBLE, RISE,
-            SINK,
+            HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR, TINT, UNROLL, SWAP, BUBBLE,
+            MENU_IN, MENU_OUT, RISE, SINK,
         ] {
             let mut spring = Spring::at(0.0);
             spring.set_target(1.0);

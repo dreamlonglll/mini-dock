@@ -4,6 +4,7 @@ mod glass;
 pub mod icons;
 mod live;
 pub mod monitor;
+pub mod popup;
 pub mod shell;
 pub mod surface;
 pub mod system;

@@ -36,27 +36,27 @@ const DATE: f32 = 11.0;
 const LINE: f32 = 8.5;
 
 /// 一个按钮对鼠标的反应。
-struct Touch {
-    hover: Spring,
+pub struct Touch {
+    pub hover: Spring,
     press: Spring,
 }
 
 impl Touch {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             hover: Spring::at(0.0),
             press: Spring::at(0.0),
         }
     }
 
-    fn tick(&mut self, hot: bool, down: bool, tick: Tick) -> bool {
+    pub fn tick(&mut self, hot: bool, down: bool, tick: Tick) -> bool {
         self.hover.set_target(if hot { 1.0 } else { 0.0 });
         self.press.set_target(if hot && down { 1.0 } else { 0.0 });
         self.hover.tick(motion::TINT, 0.01, tick) | self.press.tick(motion::PRESS, 0.01, tick)
     }
 
     /// 底色的不透明度
-    fn tint(&self) -> f32 {
+    pub fn tint(&self) -> f32 {
         0.09 * self.hover.value() + 0.08 * self.press.value()
     }
 }

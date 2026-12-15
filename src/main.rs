@@ -17,18 +17,19 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use flume::{Receiver, Sender};
-use gpui::{
-    AppContext as _, AsyncApp, QuitMode, WindowBackgroundAppearance, WindowHandle, WindowKind,
-    WindowOptions,
-};
-use windows::Win32::Foundation::RECT;
+use gpui::{AppContext as _, AsyncApp, QuitMode, WindowHandle};
+use windows::Win32::Foundation::{POINT, RECT};
 
 use config::{Config, Monitors};
-use dock::{DockView, SINK_LIMIT};
+use dock::{
+    DockView, SINK_LIMIT,
+    menu::{self, MenuView},
+};
 use order::Order;
 use settings::SettingsView;
 use win::{
     monitor::{self, Monitor},
+    popup::Popup,
     shell::{self, Event, Shell},
     surface::{self, Frame, Layers, LayersHandle},
     system::{Status, System},
@@ -90,6 +91,7 @@ fn main() -> Result<()> {
                     ready: false,
                     fullscreen: Vec::new(),
                     open: Vec::new(),
+                    menu: None,
                     settings: None,
                 };
                 docks.rebuild(cx);
@@ -143,6 +145,8 @@ struct Docks {
     ready: bool,
     fullscreen: Vec<isize>,
     open: Vec<(Monitor, WindowHandle<DockView>)>,
+    /// 最近一次弹出的右键菜单，和它所在的屏幕（HMONITOR）。可能已经关了
+    menu: Option<(isize, WindowHandle<MenuView>)>,
     settings: Option<WindowHandle<gpui::component::Root>>,
 }
 
@@ -161,6 +165,8 @@ impl Docks {
                 }
                 Event::Foreground(window) => {
                     self.foreground = window;
+                    // 菜单自己到前台不会报告，所以一定是切到了别处
+                    self.close_menu(cx);
                     self.each(cx, |view, docks, cx| {
                         view.set_foreground(docks.foreground, cx);
                     });
@@ -213,6 +219,14 @@ impl Docks {
                         self.request_icons();
                     }
                 }
+                Event::Pressed => self.close_menu(cx),
+                Event::OpenMenu(at) => {
+                    if let Err(error) = self.open_menu(at, cx) {
+                        log::error!("弹出菜单失败：{error:#}");
+                    }
+                    self.hold_docks(cx);
+                }
+                Event::MenuClosed => self.hold_docks(cx),
                 Event::OpenSettings(monitor) => {
                     if let Err(error) = self.open_settings(monitor, cx) {
                         log::error!("打开设置窗口失败：{error:#}");
@@ -316,15 +330,67 @@ impl Docks {
         Ok(())
     }
 
+    fn open_menu(&mut self, at: POINT, cx: &AsyncApp) -> Result<()> {
+        let covers = |bounds: &RECT| {
+            (bounds.left..bounds.right).contains(&at.x)
+                && (bounds.top..bounds.bottom).contains(&at.y)
+        };
+        let dock = self.open.iter().find(|(m, _)| covers(&m.bounds));
+        let (monitor, _) = dock.context("点的地方没有 dock")?;
+        let (plays, speed) = (self.plays(cx), self.config.animation.speed);
+        let old = self.fold_menu(cx);
+        let menu = menu::open(at, monitor, plays, speed, old, self.events.clone(), cx);
+        if let (Err(_), Some(old)) = (&menu, old) {
+            old.dismiss();
+        }
+        self.menu = Some((monitor.handle, menu?));
+        Ok(())
+    }
+
+    fn close_menu(&self, cx: &AsyncApp) {
+        if let Some(popup) = self.fold_menu(cx) {
+            popup.dismiss();
+        }
+    }
+
+    /// 让开着的菜单开始淡出，它占着的前台由调用方处理。
+    fn fold_menu(&self, cx: &AsyncApp) -> Option<Popup> {
+        let (_, menu) = self.menu.as_ref()?;
+        // 淡出完的窗口已经没了，更新会失败
+        let folded = cx.update(|cx| menu.update(cx, |menu, _, cx| menu.fold(cx)));
+        folded.ok()?
+    }
+
+    /// 菜单开着时，弹出它的那个 dock 停在原样，别的照常。
+    fn hold_docks(&self, cx: &AsyncApp) {
+        let shown = self
+            .menu
+            .as_ref()
+            .filter(|(_, menu)| cx.update(|cx| menu.read(cx).is_ok_and(MenuView::is_open)));
+        let shown = shown.map(|(monitor, _)| *monitor);
+        self.each_on(cx, |monitor, view, cx| {
+            view.set_menu(shown == Some(monitor.handle), cx);
+        });
+    }
+
     fn show_apps(&mut self, cx: &AsyncApp) {
         self.order.arrange(&mut self.apps);
         self.each(cx, |view, docks, cx| view.set_apps(&docks.apps, cx));
     }
 
     fn each(&self, cx: &AsyncApp, f: impl Fn(&mut DockView, &Self, &mut gpui::Context<DockView>)) {
+        self.each_on(cx, |_, view, cx| f(view, self, cx));
+    }
+
+    /// 同 [`Self::each`]，还给出每个 dock 在哪块屏幕上。
+    fn each_on(
+        &self,
+        cx: &AsyncApp,
+        f: impl Fn(&Monitor, &mut DockView, &mut gpui::Context<DockView>),
+    ) {
         cx.update(|cx| {
-            for (_, window) in &self.open {
-                if let Err(error) = window.update(cx, |view, _, cx| f(view, self, cx)) {
+            for (monitor, window) in &self.open {
+                if let Err(error) = window.update(cx, |view, _, cx| f(monitor, view, cx)) {
                     log::error!("更新 dock 失败：{error:#}");
                 }
             }
@@ -357,6 +423,7 @@ impl Docks {
     }
 
     fn rebuild(&mut self, cx: &AsyncApp) {
+        self.close_menu(cx);
         self.close(cx);
         let plays = self.plays(cx);
         for monitor in self.wanted_monitors() {
@@ -407,21 +474,7 @@ impl Docks {
             plays,
             monitor.scale,
         );
-        let options = WindowOptions {
-            titlebar: None,
-            focus: false,
-            // 显示之前要先改样式和位置，由 Layers 负责显示
-            show: false,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            // dock 从不激活，默认的失焦限帧会把动画压到 30fps
-            inactive_frame_interval: None,
-            ..Default::default()
-        };
-        let window = cx.open_window(options, move |_, cx| cx.new(|_| view))?;
+        let window = cx.open_window(surface::window_options(), move |_, cx| cx.new(|_| view))?;
 
         let hwnd = cx.update(|cx| window.update(cx, |_, window, _| surface::hwnd(window)))?;
         let layers = Layers::new(
@@ -458,15 +511,8 @@ impl Docks {
     /// 给全屏程序让位，或者回来。`animate` 为真时从屏幕底边滑进滑出，为假时直接就位。
     fn update_visibility(&self, animate: bool, cx: &AsyncApp) {
         let visible = |monitor: &Monitor| self.ready && !self.fullscreen.contains(&monitor.handle);
-        cx.update(|cx| {
-            for (monitor, window) in &self.open {
-                let updated = window.update(cx, |view, _, cx| {
-                    view.set_visible(visible(monitor), animate, cx);
-                });
-                if let Err(error) = updated {
-                    log::error!("更新 dock 失败：{error:#}");
-                }
-            }
+        self.each_on(cx, |monitor, view, cx| {
+            view.set_visible(visible(monitor), animate, cx);
         });
         for (monitor, layers) in self.layers(cx) {
             if visible(&monitor) {

@@ -5,6 +5,7 @@
 mod bubble;
 mod glyphs;
 mod marks;
+pub mod menu;
 mod paint;
 mod tail;
 
@@ -81,8 +82,10 @@ pub struct DockView {
     toggled: Option<Point<Pixels>>,
     /// 放大的展开程度
     magnify: Spring,
-    /// 收回途中从另一处重新移入时，放大中心从旧位置滑到指针处的剩余距离
+    /// 放大的中心忽然换了地方时，从旧位置滑过去的剩余距离
     drift: Spring,
+    /// 右键菜单是从这里弹出来的。开着的时候放大停在原样，不跟着指针走，看得出菜单是谁的
+    held: Option<f32>,
     press: Option<Press>,
     /// 最近拖过的图标，画在最上面
     lifted: Option<String>,
@@ -196,6 +199,7 @@ impl DockView {
             toggled: None,
             magnify: Spring::at(0.0),
             drift: Spring::at(0.0),
+            held: None,
             press: None,
             lifted: None,
             last_frame: None,
@@ -277,6 +281,26 @@ impl DockView {
     pub fn set_start_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         self.start.open.set_target(if open { 1.0 } else { 0.0 });
         cx.notify();
+    }
+
+    /// 右键菜单是不是开着，而且是从这个 dock 上弹出来的。
+    pub fn set_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.held.is_some() != open {
+            self.hold(open.then(|| f32::from(self.pointer.x)));
+            cx.notify();
+        }
+    }
+
+    /// 换放大的中心，画面上从原来的地方滑过去。
+    fn hold(&mut self, held: Option<f32>) {
+        let before = self.focus();
+        self.held = held;
+        self.drift.nudge(before - self.focus());
+    }
+
+    /// 放大的中心该在哪里，还没算上 `drift`。
+    fn focus(&self) -> f32 {
+        self.held.unwrap_or(f32::from(self.pointer.x))
     }
 
     /// `apps` 已经按要显示的顺序排好。
@@ -383,7 +407,7 @@ impl DockView {
         let apps = presence.iter().map(|p| p.max(0.0)).sum();
         let metrics = self.metrics().fit(width, apps, &tail);
         let focus = Focus {
-            x: f32::from(self.pointer.x) + self.drift.value(),
+            x: self.focus() + self.drift.value(),
             amount: self.magnify.value(),
         };
         let layout = Layout::new(width, &presence, &tail, metrics, focus);
@@ -409,7 +433,7 @@ impl DockView {
             let _ = self.events.send(Event::Sunk);
         }
 
-        self.hovered = self.layers.as_ref().is_some_and(Layers::hovered);
+        self.hovered = self.held.is_none() && self.layers.as_ref().is_some_and(Layers::hovered);
         if !self.hovered {
             self.let_go();
             self.toggled = None;
@@ -419,11 +443,13 @@ impl DockView {
             .as_ref()
             .is_some_and(|press| press.drag.is_some());
         let on_tail = f32::from(self.pointer.x) >= self.layout(width).1.tail();
-        // 关掉动画时也不放大：位置变化本身就是动效，改用静态高亮。指针在右侧时同样不放大：那里的图标
-        // 小，整条一动就点偏了
-        let expanded = self.hovered && self.plays && (dragging || !on_tail);
-        self.magnify.set_target(if expanded { 1.0 } else { 0.0 });
-        let token = if expanded {
+        if self.held.is_none() {
+            // 关掉动画时也不放大：位置变化本身就是动效，改用静态高亮。指针在右侧时同样不放大：那里的
+            // 图标小，整条一动就点偏了
+            let expanded = self.hovered && self.plays && (dragging || !on_tail);
+            self.magnify.set_target(if expanded { 1.0 } else { 0.0 });
+        }
+        let token = if self.magnify.target() == 1.0 {
             motion::HOVER_IN
         } else {
             motion::HOVER_OUT
@@ -597,14 +623,11 @@ impl DockView {
     }
 
     fn mouse_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let x = event.position.x;
-        if !self.hovered {
-            self.hovered = true;
-            // 还没收完就从别处移入：让放大中心滑过去，而不是瞬移
-            let from = f32::from(self.pointer.x - x) + self.drift.value();
-            let visible = self.magnify.value() > 0.01;
-            self.drift.jump(if visible { from } else { 0.0 });
+        if self.held.is_some() {
+            self.pointer = event.position;
+            return;
         }
+        self.enter(event.position);
         let held = self.press.as_ref().map(|press| press.button);
         if held.is_some() && event.pressed_button != held {
             // 松开的消息可能被别的窗口抢走
@@ -620,6 +643,18 @@ impl DockView {
             self.tell(icon, TrayInput::Move, f32::from(area.width));
         }
         cx.notify();
+    }
+
+    /// 指针从别处来到 `position`。还没收完就又移入的话，让放大中心滑过去，而不是瞬移。
+    fn enter(&mut self, position: Point<Pixels>) {
+        if self.hovered {
+            return;
+        }
+        self.hovered = true;
+        let from = self.focus() - f32::from(position.x) + self.drift.value();
+        let visible = self.magnify.value() > 0.01;
+        self.drift.jump(if visible { from } else { 0.0 });
+        self.held = None;
     }
 
     /// 指针到了 `position`。按着图标移动得够远，就把它拖起来。
@@ -688,9 +723,24 @@ impl DockView {
         let width = f32::from(area.width);
         // 上一次按下没等到松开的话，就当它取消了
         self.press = None;
-        self.hovered = true;
+        self.enter(event.position);
         self.point_at(event.position);
         self.aim(area, Instant::now(), cx);
+        self.bubble.dismiss();
+        cx.notify();
+        // 开始按钮和托盘图标的右键另有用处
+        if event.button == MouseButton::Right
+            && !matches!(self.hot, Some(Target::Start | Target::Tray(_)))
+            && self.inside(event.position, area)
+            && let Some(layers) = &self.layers
+        {
+            let at = layers.to_screen(event.position, self.scale);
+            // 主循环退出后没人收，忽略
+            let _ = self.events.send(Event::OpenMenu(at));
+            self.hold(Some(f32::from(event.position.x)));
+            return;
+        }
+        let _ = self.events.send(Event::Pressed);
 
         let x = f32::from(event.position.x);
         let grab = match &self.hot {
@@ -709,7 +759,6 @@ impl DockView {
             grab: grab.unwrap_or_default(),
             drag: None,
         });
-        self.bubble.dismiss();
         if let Some(Target::Tray(icon)) = self.hot
             && let Some(button) = tray_button(event.button)
         {
@@ -721,7 +770,6 @@ impl DockView {
             };
             self.tell(icon, input, width);
         }
-        cx.notify();
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -757,11 +805,6 @@ impl DockView {
             (Some(Target::Start), MouseButton::Right) => {
                 if clicked {
                     self.system.open(Panel::PowerUser);
-                }
-            }
-            (_, MouseButton::Right) => {
-                if inside {
-                    self.shell.show_menu();
                 }
             }
             (Some(target), MouseButton::Left) if clicked => self.click(&target),

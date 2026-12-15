@@ -17,6 +17,7 @@ use std::{
 };
 
 use flume::Sender;
+use gpui::{Pixels, Point, WindowBackgroundAppearance, WindowKind, WindowOptions};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -92,6 +93,24 @@ struct Shared {
 pub struct Layers {
     glass: Glass,
     shared: Rc<Shared>,
+}
+
+/// dock 和右键菜单用的 gpui 窗口：透明、没有边框，建好先不显示，由 [`Layers`] 和
+/// [`Popup`](super::popup::Popup) 改好样式和位置再显示。
+pub fn window_options() -> WindowOptions {
+    WindowOptions {
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        // dock 从不激活，默认的失焦限帧会把动画压到 30fps
+        inactive_frame_interval: None,
+        ..Default::default()
+    }
 }
 
 /// 从 gpui 窗口取 HWND。
@@ -184,6 +203,15 @@ impl Layers {
     /// 鼠标一帧之内扫过时收不到“离开”。
     pub fn hovered(&self) -> bool {
         self.shared.hovered.get()
+    }
+
+    /// 图标层窗口内的 `position` 在屏幕上的物理像素。
+    pub fn to_screen(&self, position: Point<Pixels>, scale: f32) -> POINT {
+        let frame = self.shared.frame.get().icons;
+        POINT {
+            x: frame.left + (f32::from(position.x) * scale).round() as i32,
+            y: frame.top + (f32::from(position.y) * scale).round() as i32,
+        }
     }
 
     /// 底板上从 `left` 到 `right`（图标层窗口内的逻辑坐标）的一段，在屏幕上的物理像素。底板高 `height`，
@@ -484,7 +512,7 @@ extern "system" fn surface_proc(
     }
 }
 
-fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
+pub(super) fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
     // SAFETY: 传入的是 value 的地址和它自己的大小
     let result = unsafe {
         DwmSetWindowAttribute(
@@ -501,13 +529,13 @@ fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
 
 /// gpui 的 `Transparent` 背景会附带一层旧式 accent 渐变，在 Win11 上显示成一片染色的玻璃
 /// （zed-industries/gpui#172）。图标层的透明靠交换链自己的 alpha，不需要它。
-fn clear_accent(hwnd: HWND) {
+pub(super) fn clear_accent(hwnd: HWND) {
     const WCA_ACCENT_POLICY: u32 = 19;
     // 依次是状态、标志、颜色、动画；状态 0 是关闭
     set_composition_attribute(hwnd, WCA_ACCENT_POLICY, [0u32; 4]);
 }
 
-fn point(lparam: LPARAM) -> POINT {
+pub(super) fn point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam.0 as i16 as i32,
         y: (lparam.0 >> 16) as i16 as i32,
