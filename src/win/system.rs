@@ -67,7 +67,8 @@ pub struct Volume {
 pub struct Battery {
     /// 0~100
     pub percent: u8,
-    pub charging: bool,
+    /// 接着电源。充到上限停下来也算：用户关心的是会不会没电
+    pub plugged: bool,
 }
 
 /// 系统自己的面板。已经开着时再开一次就是关掉。

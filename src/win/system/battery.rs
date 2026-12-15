@@ -12,7 +12,7 @@ use windows::Win32::{
 use super::Battery;
 
 /// 以下都是 `SYSTEM_POWER_STATUS` 的取值
-const CHARGING: u8 = 8;
+const ONLINE: u8 = 1;
 const NO_BATTERY: u8 = 128;
 const UNKNOWN: u8 = 255;
 
@@ -45,7 +45,7 @@ fn parse(status: SYSTEM_POWER_STATUS) -> Option<Battery> {
     let known = flag != UNKNOWN && flag & NO_BATTERY == 0 && status.BatteryLifePercent <= 100;
     known.then_some(Battery {
         percent: status.BatteryLifePercent,
-        charging: flag & CHARGING != 0,
+        plugged: status.ACLineStatus == ONLINE,
     })
 }
 
@@ -55,22 +55,24 @@ mod tests {
 
     #[test]
     fn 有没有电池() {
-        let parse = |flag, percent| {
+        let parse = |line, flag, percent| {
             parse(SYSTEM_POWER_STATUS {
-                ACLineStatus: 1,
+                ACLineStatus: line,
                 BatteryFlag: flag,
                 BatteryLifePercent: percent,
                 ..Default::default()
             })
-            .map(|battery| (battery.percent, battery.charging))
+            .map(|battery| (battery.percent, battery.plugged))
         };
-        assert_eq!(parse(128, 255), None);
-        assert_eq!(parse(255, 255), None);
-        assert_eq!(parse(0, 255), None);
-        assert_eq!(parse(0, 60), Some((60, false)));
+        assert_eq!(parse(1, 128, 255), None);
+        assert_eq!(parse(1, 255, 255), None);
+        assert_eq!(parse(0, 0, 255), None);
+        assert_eq!(parse(0, 0, 60), Some((60, false)));
         // 高电量、正在充电
-        assert_eq!(parse(1 | 8, 80), Some((80, true)));
-        // 插着电但已经充满
-        assert_eq!(parse(1, 100), Some((100, false)));
+        assert_eq!(parse(1, 1 | 8, 80), Some((80, true)));
+        // 插着电，但充到上限停了
+        assert_eq!(parse(1, 1, 80), Some((80, true)));
+        // 不知道接没接电源
+        assert_eq!(parse(255, 1, 80), Some((80, false)));
     }
 }

@@ -505,12 +505,12 @@ fn describe(status: &Status) -> String {
         }
     }));
     lines.extend(status.battery.map(|battery| {
-        let charging = if battery.charging {
-            "，正在充电"
+        let plugged = if battery.plugged {
+            "，已接通电源"
         } else {
             ""
         };
-        format!("电量 {}%{charging}", battery.percent)
+        format!("电量 {}%{plugged}", battery.percent)
     }));
     lines.join("\n")
 }
@@ -660,12 +660,12 @@ mod tests {
         });
         status.battery = Some(Battery {
             percent: 80,
-            charging: true,
+            plugged: true,
         });
         status.network = Network::Wifi(9);
         assert_eq!(
             describe(&status),
-            "无线网络已连接，信号良好\n已静音\n电量 80%，正在充电"
+            "无线网络已连接，信号良好\n已静音\n电量 80%，已接通电源"
         );
     }
 }

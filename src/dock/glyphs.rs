@@ -101,14 +101,14 @@ pub fn volume(volume: Volume) -> String {
 
 pub fn battery(battery: Battery) -> String {
     let level = 9.4 * f32::from(battery.percent.min(100)) / 100.0;
-    // 充电时把电量压淡，上面的闪电才看得清
-    let opacity = if battery.charging { 0.4 } else { 1.0 };
+    // 接着电源时把电量压淡，上面的闪电才看得清
+    let opacity = if battery.plugged { 0.4 } else { 1.0 };
     let mut body = path("M15.3 7v2", true);
     body += r#"<rect x=".8" y="4.1" width="12.4" height="7.8" rx="2.2"/>"#;
     body += &format!(
         r#"<rect x="2.3" y="5.6" width="{level:.1}" height="4.8" rx="1" fill="black" fill-opacity="{opacity}" stroke="none"/>"#
     );
-    if battery.charging {
+    if battery.plugged {
         body += &path("M8.2 3.2L5.2 8.4h3.6l-3 4.4", true);
     }
     body
