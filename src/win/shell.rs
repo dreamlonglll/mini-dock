@@ -535,7 +535,7 @@ fn is_off_taskbar(window: HWND) -> bool {
     !unsafe { GetPropW(window, w!("ITaskList_Deleted")) }.is_invalid()
 }
 
-fn class_name(window: HWND) -> String {
+pub(super) fn class_name(window: HWND) -> String {
     let mut buffer = [0u16; 64];
     // SAFETY: 缓冲区长度由切片带过去
     let length = unsafe { GetClassNameW(window, &mut buffer) };

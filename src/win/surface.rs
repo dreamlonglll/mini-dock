@@ -13,7 +13,6 @@
 use std::{
     cell::Cell,
     rc::{Rc, Weak},
-    sync::OnceLock,
 };
 
 use flume::Sender;
@@ -42,6 +41,7 @@ use super::{
     glass::{self, Glass},
     live, set_composition_attribute,
     shell::Event,
+    taskbar_created,
 };
 use crate::config::Backdrop;
 
@@ -377,13 +377,6 @@ fn track_leave(hwnd: HWND) {
     }
 }
 
-/// Explorer 重启后广播给所有窗口的消息。
-fn explorer_restarted() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: 参数是常量字符串
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
-}
-
 extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: WM_NCCREATE 的 lparam 是 CREATESTRUCTW，其中带着 Shared 的指针；
     // Layers 销毁底板之后才释放 Shared
@@ -409,7 +402,7 @@ extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             // 按下后由图标层捕获鼠标，底板会因此收到离开；这时不算离开，等松开再重新判断
             WM_MOUSELEAVE if GetCapture() != shared.surface => shared.left(),
             WM_DISPLAYCHANGE => _ = shared.events.send(Event::Relayout),
-            _ if message == explorer_restarted() => {
+            _ if message == taskbar_created() => {
                 // 壁纸是 Explorer 画的，要重新取
                 shared.theme.set(None);
                 let _ = shared.events.send(Event::Redraw);

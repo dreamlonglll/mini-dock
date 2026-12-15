@@ -13,6 +13,7 @@ pub mod tray;
 use std::{
     ffi::c_void,
     hash::{DefaultHasher, Hash as _, Hasher as _},
+    sync::OnceLock,
 };
 
 use windows::{
@@ -24,7 +25,8 @@ use windows::{
             Threading::CreateMutexW,
         },
         UI::WindowsAndMessaging::{
-            SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+            RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
         },
     },
     core::{BOOL, HSTRING, s, w},
@@ -46,19 +48,30 @@ pub fn system_animations_enabled() -> bool {
 }
 
 /// 抢到单实例锁时返回句柄（进程存活期间不能释放），已有实例在跑时返回 `None`。
-/// 用 `MINI_DOCK_CONFIG_DIR` 隔离出来的测试实例各用各的锁，不和用户正在用的那个抢。
 pub fn single_instance() -> windows::core::Result<Option<HANDLE>> {
-    let mut name = String::from("Local\\mini-dock");
+    // SAFETY: 名字在调用期间有效；GetLastError 紧跟在 CreateMutexW 之后
+    unsafe {
+        let mutex = CreateMutexW(None, false, &instance_name("mini-dock"))?;
+        Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(mutex))
+    }
+}
+
+/// 命名对象的名字。用 `MINI_DOCK_CONFIG_DIR` 隔离出来的测试实例各用各的，不和用户正在用的那个抢。
+fn instance_name(kind: &str) -> HSTRING {
+    let mut name = format!("Local\\{kind}");
     if let Some(dir) = std::env::var_os("MINI_DOCK_CONFIG_DIR") {
         let mut hasher = DefaultHasher::new();
         dir.hash(&mut hasher);
         name += &format!("-{:x}", hasher.finish());
     }
-    // SAFETY: 名字在调用期间有效；GetLastError 紧跟在 CreateMutexW 之后
-    unsafe {
-        let mutex = CreateMutexW(None, false, &HSTRING::from(name))?;
-        Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(mutex))
-    }
+    name.into()
+}
+
+/// Explorer 重启后广播给所有窗口的消息。
+fn taskbar_created() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: 参数是常量字符串
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
 /// 设置一项没有公开头文件的窗口合成属性。函数只能按名字取；系统不支持就维持原样。

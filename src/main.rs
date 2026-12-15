@@ -32,14 +32,18 @@ use win::{
     shell::{self, Event, Shell},
     surface::{self, Frame, Layers, LayersHandle},
     system::{Status, System},
-    taskbar::Taskbar,
+    taskbar::{Taskbar, guard},
     tray::{Marks, Tray, TrayIcon},
 };
 
 fn main() -> Result<()> {
     let dir = config::dir()?;
+    if let Some(guard) = guard::Role::from_args() {
+        init_logging(&dir, true)?;
+        return guard.run();
+    }
     let config_path = dir.join("config.toml");
-    init_logging(&dir)?;
+    init_logging(&dir, false)?;
 
     let Some(_instance) = win::single_instance()? else {
         log::warn!("已有一个 mini-dock 在运行，本次退出");
@@ -89,6 +93,8 @@ fn main() -> Result<()> {
                     settings: None,
                 };
                 docks.rebuild(cx);
+                // 任务栏让出地方如果正好赶在窗口建好之前，窗口收不到通知，所以建好后再核对一次
+                let _ = docks.events.send(Event::Relayout);
                 docks.run(inbox, cx).await;
                 docks.save();
                 docks.close(cx);
@@ -99,11 +105,17 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// release 版没有控制台，日志写到配置目录的 `mini-dock.log`，每次启动重新开始。
-fn init_logging(dir: &Path) -> Result<()> {
+/// release 版没有控制台，日志写到配置目录的 `mini-dock.log`，每次启动重新开始。守护进程接在主进程后面写。
+fn init_logging(dir: &Path, append: bool) -> Result<()> {
     let path = dir.join("mini-dock.log");
-    let file =
+    if !append {
         std::fs::File::create(&path).with_context(|| format!("创建 {} 失败", path.display()))?;
+    }
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("打开 {} 失败", path.display()))?;
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,mini_dock=info"),
     )
