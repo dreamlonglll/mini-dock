@@ -323,7 +323,13 @@ impl Render for DockView {
         let metrics = self.metrics();
         if let Some(layers) = &self.layers {
             layers.set_theme(self.config.dock.backdrop, dark);
-            layers.place_plate(layout.left, layout.right, metrics.bar_height(), self.scale);
+            layers.place_plate(
+                layout.left,
+                layout.right,
+                metrics.bar_height(),
+                metrics.radius(),
+                self.scale,
+            );
         }
 
         div()

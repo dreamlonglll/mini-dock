@@ -125,7 +125,7 @@ impl Docks {
                     self.fullscreen = monitors;
                     self.update_visibility(cx);
                 }
-                Event::PointerLeft => self.each(cx, |_, _, cx| cx.notify()),
+                Event::Redraw => self.each(cx, |_, _, cx| cx.notify()),
                 Event::Relayout => {
                     // 一次改动会从每块底板各来一份通知，等系统摆完再处理，并去掉多余的
                     cx.background_executor()
@@ -341,6 +341,7 @@ impl Docks {
         let layers = Layers::new(
             hwnd.context("取不到窗口句柄")?,
             surface_frame(&monitor, &self.config),
+            monitor.scale,
             self.events.clone(),
         )?;
         cx.update(|cx| window.update(cx, |view, _, cx| view.attach(layers, cx)))?;

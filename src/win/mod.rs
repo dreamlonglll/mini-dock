@@ -1,5 +1,6 @@
 //! 所有直接碰 Win32 的代码。
 
+mod glass;
 pub mod icons;
 pub mod monitor;
 pub mod shell;

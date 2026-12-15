@@ -22,16 +22,14 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-                DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-                DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+                DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
+                DwmSetWindowAttribute,
             },
-            Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC, InvalidateRect, MapWindowPoints},
+            Gdi::MapWindowPoints,
         },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
         UI::{
-            Controls::MARGINS,
             Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
@@ -40,7 +38,7 @@ use windows::{
     core::{BOOL, PCWSTR, s, w},
 };
 
-use super::shell::Event;
+use super::{glass::Glass, shell::Event};
 use crate::config::Backdrop;
 
 const PLATE_CLASS: PCWSTR = w!("MiniDockPlate");
@@ -56,14 +54,14 @@ struct Shared {
     /// 鼠标在底板上，或在底板上按下后还没松开
     hovered: Cell<bool>,
     visible: Cell<bool>,
+    /// 已经应用的材质和明暗；清空后下次渲染会重新应用
     theme: Cell<Option<(Backdrop, bool)>>,
-    /// 纯色底板的颜色；毛玻璃时为黑色（在扩展边框里等于全透明）
-    fill: Cell<COLORREF>,
     events: Sender<Event>,
 }
 
 /// 一块屏幕上的两层窗口。丢弃时销毁底板；图标层由 gpui 销毁。
 pub struct Layers {
+    glass: Glass,
     shared: Rc<Shared>,
 }
 
@@ -77,7 +75,12 @@ pub fn hwnd(window: &gpui::Window) -> Option<HWND> {
 
 impl Layers {
     /// 接管一个刚创建、尚未显示的 gpui 窗口。不能在 gpui 的 update 里调用。
-    pub fn new(surface: HWND, frame: RECT, events: Sender<Event>) -> windows::core::Result<Self> {
+    pub fn new(
+        surface: HWND,
+        frame: RECT,
+        scale: f32,
+        events: Sender<Event>,
+    ) -> windows::core::Result<Self> {
         let shared = Rc::new(Shared {
             surface,
             plate: Cell::default(),
@@ -86,55 +89,16 @@ impl Layers {
             hovered: Cell::new(false),
             visible: Cell::new(false),
             theme: Cell::new(None),
-            fill: Cell::new(COLORREF(0)),
             events,
         });
-        let layers = Self { shared };
-        layers.create_plate()?;
+        let plate = create_plate(&shared)?;
+        shared.plate.set(plate);
+        let layers = Self {
+            glass: Glass::new(plate, scale)?,
+            shared,
+        };
         layers.adopt_surface()?;
         Ok(layers)
-    }
-
-    fn create_plate(&self) -> windows::core::Result<()> {
-        // SAFETY: 窗口类只注册一次（重复注册会失败，忽略即可）；Shared 的指针在底板销毁前有效
-        unsafe {
-            let instance = GetModuleHandleW(None)?.into();
-            RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(plate_proc),
-                hInstance: instance,
-                lpszClassName: PLATE_CLASS,
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
-                ..Default::default()
-            });
-            // 带 WS_THICKFRAME 才有 DWM 的阴影、圆角和背景材质；非客户区在 WM_NCCALCSIZE 里去掉
-            let plate = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                PLATE_CLASS,
-                w!("mini-dock"),
-                WS_POPUP | WS_THICKFRAME,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(instance),
-                Some(Rc::as_ptr(&self.shared).cast()),
-            )?;
-            self.shared.plate.set(plate);
-            DwmExtendFrameIntoClientArea(
-                plate,
-                &MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
-                },
-            )?;
-            set_attribute(plate, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-            set_attribute(plate, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
-        }
-        Ok(())
     }
 
     fn adopt_surface(&self) -> windows::core::Result<()> {
@@ -178,20 +142,8 @@ impl Layers {
         if self.shared.theme.replace(Some((backdrop, dark))) == Some((backdrop, dark)) {
             return;
         }
-        let plate = self.shared.plate.get();
-        let (material, fill) = match (backdrop, dark) {
-            (Backdrop::Acrylic, _) => (DWMSBT_TRANSIENTWINDOW, COLORREF(0)),
-            (Backdrop::Solid, true) => (DWMSBT_NONE, COLORREF(0x002B_2B2B)),
-            (Backdrop::Solid, false) => (DWMSBT_NONE, COLORREF(0x00F3_F3F3)),
-        };
-        self.shared.fill.set(fill);
-        set_attribute(plate, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
-        set_attribute(plate, DWMWA_SYSTEMBACKDROP_TYPE, material);
-        // SAFETY: plate 是本线程的窗口。失焦时 DWM 会把毛玻璃退成纯色，底板永远不会被激活，
-        // 所以主动告诉它“按激活态画”
-        unsafe {
-            SendMessageW(plate, WM_NCACTIVATE, Some(WPARAM(1)), None);
-            let _ = InvalidateRect(Some(plate), None, true);
+        if let Err(error) = self.glass.set_theme(backdrop, dark) {
+            log::error!("设置底板材质失败：{error}");
         }
     }
 
@@ -209,7 +161,7 @@ impl Layers {
     /// 让底板贴合图标：参数是图标层窗口内的逻辑坐标。
     ///
     /// 只动底板，可以在 gpui 渲染时调用。
-    pub fn place_plate(&self, left: f32, right: f32, height: f32, scale: f32) {
+    pub fn place_plate(&self, left: f32, right: f32, height: f32, radius: f32, scale: f32) {
         let frame = self.shared.frame.get();
         let rect = RECT {
             left: frame.left + (left * scale).round() as i32,
@@ -217,6 +169,11 @@ impl Layers {
             top: frame.bottom - (height * scale).round() as i32,
             bottom: frame.bottom,
         };
+        let radius = (radius * scale).round() as i32;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if let Err(error) = self.glass.resize(width, height, radius) {
+            log::error!("调整底板大小失败：{error}");
+        }
         if self.shared.plate_rect.replace(rect) == rect {
             return;
         }
@@ -227,14 +184,47 @@ impl Layers {
                 None,
                 rect.left,
                 rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                width,
+                height,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
             )
         };
         if let Err(error) = moved {
             log::error!("摆放底板失败：{error}");
         }
+    }
+}
+
+fn create_plate(shared: &Rc<Shared>) -> windows::core::Result<HWND> {
+    // SAFETY: 窗口类只注册一次（重复注册会失败，忽略即可）；Shared 的指针在底板销毁前有效
+    unsafe {
+        let instance = GetModuleHandleW(None)?.into();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(plate_proc),
+            hInstance: instance,
+            lpszClassName: PLATE_CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        });
+        // 内容全部由 Glass 合成，窗口自己没有位图
+        let plate = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            PLATE_CLASS,
+            w!("mini-dock"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            Some(Rc::as_ptr(shared).cast()),
+        )?;
+        set_attribute(plate, DWMWA_USE_HOSTBACKDROPBRUSH, 1i32);
+        set_attribute(plate, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+        set_attribute(plate, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
+        Ok(plate)
     }
 }
 
@@ -333,7 +323,7 @@ impl Shared {
             unsafe {
                 let _ = PostMessageW(Some(self.surface), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
             }
-            let _ = self.events.send(Event::PointerLeft);
+            let _ = self.events.send(Event::Redraw);
         }
     }
 }
@@ -367,22 +357,6 @@ extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
         match message {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
-            WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
-            // 始终按激活态画，见 set_theme
-            WM_NCACTIVATE => return DefWindowProcW(hwnd, message, WPARAM(1), LPARAM(-1)),
-            WM_GETMINMAXINFO => {
-                let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                info.ptMinTrackSize = POINT { x: 1, y: 1 };
-                return LRESULT(0);
-            }
-            WM_ERASEBKGND => {
-                let mut rect = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rect);
-                let brush = CreateSolidBrush(shared.fill.get());
-                FillRect(HDC(wparam.0 as *mut _), &rect, brush);
-                let _ = DeleteObject(brush.into());
-                return LRESULT(1);
-            }
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                 shared.forward(message, wparam, lparam);
                 return LRESULT(0);
@@ -392,13 +366,15 @@ extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             WM_DISPLAYCHANGE => _ = shared.events.send(Event::Relayout),
             WM_SETTINGCHANGE => {
                 let event = match SYSTEM_PARAMETERS_INFO_ACTION(wparam.0 as u32) {
-                    SPI_SETCLIENTAREAANIMATION => Some(Event::SystemAnimation),
-                    SPI_SETWORKAREA => Some(Event::Relayout),
-                    _ => None,
+                    SPI_SETCLIENTAREAANIMATION => Event::SystemAnimation,
+                    SPI_SETWORKAREA => Event::Relayout,
+                    // 可能是“透明效果”开关变了，重新应用一次材质
+                    _ => {
+                        shared.theme.set(None);
+                        Event::Redraw
+                    }
                 };
-                if let Some(event) = event {
-                    let _ = shared.events.send(event);
-                }
+                let _ = shared.events.send(event);
             }
             _ => {}
         }

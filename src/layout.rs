@@ -20,6 +20,11 @@ impl Metrics {
         self.icon + PADDING * 2.0 + INDICATOR_SPACE
     }
 
+    /// 底板的圆角，随图标大小缩放
+    pub fn radius(&self) -> f32 {
+        self.icon * 0.3 + PADDING
+    }
+
     /// 图标层窗口的高度：底板再加上放大后冒出去的部分。窗口尺寸固定，动画期间不变。
     pub fn surface_height(&self) -> f32 {
         (self.bar_height() + self.icon * (self.magnify - 1.0)).ceil() + 2.0

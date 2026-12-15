@@ -49,8 +49,8 @@ pub enum Event {
     Foreground(isize),
     /// 这些屏幕正被全屏程序占着（HMONITOR）
     Fullscreen(Vec<isize>),
-    /// 鼠标离开了某个 dock
-    PointerLeft,
+    /// 窗口层的状态变了（鼠标离开、系统外观改变），需要重画
+    Redraw,
     /// 屏幕或工作区变了，需要重新摆放
     Relayout,
     /// Windows 的“动画效果”开关变了
