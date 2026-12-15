@@ -351,6 +351,9 @@ impl Worker {
         self.icons.retain(|(_, px), _| sizes.contains(px));
         let mut apps: Vec<App> = Vec::new();
         for window in windows {
+            if is_off_taskbar(window) {
+                continue;
+            }
             let Some(identity) = identify(window) else {
                 continue;
             };
@@ -486,6 +489,14 @@ fn is_app_window(window: HWND) -> bool {
         GetWindowThreadProcessId(window, Some(&mut process));
         process != GetCurrentProcessId() && class_name(window) != "Progman"
     }
+}
+
+/// 程序自己用 `ITaskbarList::DeleteTab` 把窗口从任务栏上撤掉了，比如 Electron 的 `skipTaskbar`。
+/// 窗口样式看不出来，系统会在窗口上留这个属性。这种窗口全屏时仍然要让位，所以不并进
+/// [`is_app_window`]。
+fn is_off_taskbar(window: HWND) -> bool {
+    // SAFETY: 只读查询
+    !unsafe { GetPropW(window, w!("ITaskList_Deleted")) }.is_invalid()
 }
 
 fn class_name(window: HWND) -> String {
