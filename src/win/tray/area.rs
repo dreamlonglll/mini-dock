@@ -14,6 +14,7 @@ use windows::{
 
 use super::{
     TrayIcon,
+    mouse::Contact,
     settings::{self, Settings},
     wire::{Name, Notify},
 };
@@ -28,19 +29,6 @@ pub fn is_built_in(name: &Name) -> bool {
         let mut members = MEMBERS.iter().map(|member| FAMILY | member << 96);
         members.any(|member| guid == GUID::from_u128(member))
     })
-}
-
-/// 怎么把消息送到图标的主人那里。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Contact {
-    pub owner: HWND,
-    pub uid: u32,
-    pub callback: u32,
-    pub version: u32,
-    /// 图标上次被操作时在屏幕上的位置
-    pub anchor: RECT,
-    /// 程序自己画提示，要告诉它什么时候该出现
-    pub draws_tip: bool,
 }
 
 #[derive(Default)]
@@ -136,9 +124,7 @@ impl Area {
                 icon.image = None;
             } else if let Some(image) = image {
                 icon.handle = handle;
-                if !icon.image.as_ref().is_some_and(|old| is_same(old, &image)) {
-                    icon.image = Some(Arc::new(RenderImage::new([Frame::new(image)])));
-                }
+                icon.image = Some(renew(icon.image.take(), image));
             } else if borrowed.is_some() {
                 icon.handle = handle;
                 icon.image = borrowed;
@@ -215,10 +201,17 @@ impl Area {
     }
 }
 
-fn is_same(old: &RenderImage, new: &RgbaImage) -> bool {
-    let size = old.size(0);
-    (size.width.0 as u32, size.height.0 as u32) == new.dimensions()
-        && old.as_bytes(0) == Some(new.as_raw())
+/// 像素没变就接着用旧的：界面按是不是同一个对象判断要不要重画和重新上传。
+pub fn renew(old: Option<Arc<RenderImage>>, new: RgbaImage) -> Arc<RenderImage> {
+    let same = |old: &Arc<RenderImage>| {
+        let size = old.size(0);
+        (size.width.0 as u32, size.height.0 as u32) == new.dimensions()
+            && old.as_bytes(0) == Some(new.as_raw())
+    };
+    match old.filter(same) {
+        Some(old) => old,
+        None => Arc::new(RenderImage::new([Frame::new(new)])),
+    }
 }
 
 #[cfg(test)]

@@ -1,26 +1,29 @@
-//! 托盘线程：建一个和任务栏同名的窗口抢在 Explorer 前面，收下程序发来的消息，再转给 Explorer。
+//! 托盘线程：建一个和任务栏同名的窗口抢在 Explorer 前面，收下程序发来的消息，再转给 Explorer。角标和“请求
+//! 注意”也是发给任务栏的，顺路留一份。
 //!
 //! 程序都在同步等我们答复，这里不能做会卡住的事。转发时要等 Explorer，等待期间照样会收到别的消息，也就是
 //! 会重入，所以不能在 [`with`] 里转发。
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     ptr,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context as _, Result};
 use flume::{Receiver, Sender};
+use gpui::RenderImage;
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM},
         System::{
             DataExchange::COPYDATASTRUCT,
             LibraryLoader::GetModuleHandleW,
             Threading::{GetCurrentThreadId, INFINITE},
         },
         UI::{
-            Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Shell::{
                 NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NIN_POPUPCLOSE,
                 NIN_POPUPOPEN,
@@ -28,18 +31,23 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 use super::{
-    TrayIcon, TrayInput,
-    area::{self, Area, Contact},
-    mouse,
+    Mark, Marks, TrayIcon, TrayInput,
+    area::{self, Area},
+    flash::Flashes,
+    mouse::{self, Contact},
     relay::{self, Parcel},
     settings::{Settings, Store},
     wire::{self, Locate, Notify},
 };
-use crate::win::{icons, shell::Event, taskbar};
+use crate::win::{
+    icons,
+    shell::{self, Event},
+    taskbar,
+};
 
 /// 一次鼠标操作：图标编号、做了什么、图标此刻的位置。
 pub type Input = (u32, TrayInput, RECT);
@@ -50,7 +58,13 @@ pub const INPUT: u32 = WM_APP + 1;
 const TRAY_CLASS: PCWSTR = w!("Shell_TrayWnd");
 const NOTIFY_CLASS: PCWSTR = w!("TrayNotifyWnd");
 
-/// 一次性的定时器，编号是 `WM_TIMER` 的 wParam。
+/// `ITaskbarList3::SetOverlayIcon` 发给任务带窗口的消息：wParam 是窗口，lParam 是图标，空的表示去掉
+const SET_OVERLAY: u32 = WM_USER + 79;
+const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
+const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
+
+/// 一次性的定时器，编号是 `WM_TIMER` 的 wParam。另外，闪着的窗口灭了之后各有一个定时器，编号是窗口句柄，
+/// 比这些都大。
 #[derive(Debug, Clone, Copy)]
 enum Timer {
     /// 把攒下的变化告诉主循环
@@ -80,10 +94,18 @@ struct Host {
     area: Area,
     store: Option<Store>,
     settings: Settings,
-    /// 上次发出去的图标
-    sent: Vec<TrayIcon>,
     /// 鼠标停在哪个图标上，它的提示面板弹出来没有
     hover: Option<(Contact, bool)>,
+    /// 各窗口的角标
+    badges: HashMap<isize, Arc<RenderImage>>,
+    flashes: Flashes,
+    /// 有窗口在请求注意时才装的钩子，盯着哪个窗口改了标题
+    renames: Option<HWINEVENTHOOK>,
+    /// 前台窗口。它自己弹的对话框也算它
+    foreground: HWND,
+    /// 上次发出去的
+    sent_icons: Vec<TrayIcon>,
+    sent_marks: Marks,
 }
 
 /// 线程的主体。窗口建好之后才从 `ready` 报告，失败也从那里说。
@@ -98,8 +120,13 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
         area: Area::default(),
         store,
         settings,
-        sent: Vec::new(),
         hover: None,
+        badges: HashMap::new(),
+        flashes: Flashes::new(blink_time()),
+        renames: None,
+        foreground: HWND::default(),
+        sent_icons: Vec::new(),
+        sent_marks: Marks::new(),
     }));
     if let Err(error) = create_windows() {
         let _ = ready.send(Err(error).context("创建托盘窗口失败"));
@@ -110,28 +137,35 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
         EVENT_OBJECT_REORDER,
         EVENT_SYSTEM_FOREGROUND,
     ] {
-        // SAFETY: 进程外钩子，回调由本线程的消息循环派发
-        let hook = unsafe {
-            SetWinEventHook(
-                event,
-                event,
-                None,
-                Some(on_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        if hook.is_invalid() {
-            log::error!("安装 WinEvent 钩子 {event:#x} 失败");
-        }
+        hook(event);
     }
+    on_foreground(HWND::default());
     place();
     raise();
     // SAFETY: 只读查询
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     announce();
+    greet_windows();
     pump(&inbox, changed.as_slice());
+}
+
+fn hook(event: u32) -> HWINEVENTHOOK {
+    // SAFETY: 进程外钩子，回调由本线程的消息循环派发
+    let hook = unsafe {
+        SetWinEventHook(
+            event,
+            event,
+            None,
+            Some(on_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook.is_invalid() {
+        log::error!("安装 WinEvent 钩子 {event:#x} 失败");
+    }
+    hook
 }
 
 /// 消息循环，到进程退出为止。别的程序能往这里投 `WM_QUIT`，不理它。
@@ -170,6 +204,11 @@ fn with<R: Default>(f: impl FnOnce(&mut Host) -> R) -> R {
             R::default()
         }
     })
+}
+
+/// 程序更新图标常常是删掉再加回来，或者连着改几次，攒一下再发出去。
+fn publish_soon() {
+    Timer::Publish.start(40);
 }
 
 impl Timer {
@@ -240,6 +279,9 @@ fn create_windows() -> windows::core::Result<()> {
         // `ITaskbarList` 的各种操作发到这个属性指的窗口
         let band = create(w!("MSTaskSwWClass"), Some(band_proc), Some(tray))?;
         SetPropW(tray, w!("TaskbandHWND"), Some(HANDLE(band.0)))?;
+        if !RegisterShellHookWindow(tray).as_bool() {
+            log::error!("收不到窗口闪烁的通知");
+        }
         // 默认收不到权限更低的程序发来的消息
         let _ = ChangeWindowMessageFilterEx(tray, WM_COPYDATA, MSGFLT_ALLOW, None);
         for message in (WM_USER + 50..=WM_USER + 85).chain([shell_hook()]) {
@@ -271,6 +313,25 @@ fn announce() {
     ANNOUNCING.set(false);
     if let Err(error) = sent {
         log::error!("没能让程序重新登记托盘图标：{error}");
+    }
+}
+
+/// 冒充 Explorer 刚给这些窗口建好任务栏按钮，守规矩的程序会把角标重新设一遍。
+fn greet_windows() {
+    extern "system" fn greet(window: HWND, message: LPARAM) -> BOOL {
+        // SAFETY: 只读查询，以及发一条不等处理的消息
+        unsafe {
+            // 别的虚拟桌面上的窗口也有角标，所以不用 shell 里那份“看得见的窗口”
+            if IsWindowVisible(window).as_bool() && shell::is_app_window(window) {
+                let _ = SendNotifyMessageW(window, message.0 as u32, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+    // SAFETY: 回调同步执行，参数只是一个消息编号
+    unsafe {
+        let message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+        let _ = EnumWindows(Some(greet), LPARAM(message as isize));
     }
 }
 
@@ -351,9 +412,12 @@ extern "system" fn tray_proc(
     match message {
         WM_COPYDATA => on_copy_data(wparam, lparam),
         WM_TIMER => {
-            if let Some(timer) = Timer::from_id(wparam.0) {
-                timer.stop();
-                on_timer(timer);
+            match Timer::from_id(wparam.0) {
+                Some(timer) => {
+                    timer.stop();
+                    on_timer(timer);
+                }
+                None => on_still_dark(HWND(wparam.0 as _)),
             }
             LRESULT(0)
         }
@@ -372,13 +436,17 @@ extern "system" fn tray_proc(
             }
             LRESULT(0)
         }
+        _ if message == shell_hook() => {
+            on_shell_hook(wparam.0 as u32, HWND(lparam.0 as _));
+            LRESULT(0)
+        }
         // 有的程序用这些消息让任务栏干活，比如最小化所有窗口
         WM_COMMAND | WM_USER..=0xBFFF => relay::pass(taskbar::explorer(), message, wparam, lparam),
         _ => default_proc(window, message, wparam, lparam),
     }
 }
 
-/// `ITaskbarList` 的消息发到这里，全部转给 Explorer。
+/// `ITaskbarList` 的消息发到这里，全部转给 Explorer，只把角标留一份。
 extern "system" fn band_proc(
     window: HWND,
     message: u32,
@@ -387,6 +455,10 @@ extern "system" fn band_proc(
 ) -> LRESULT {
     if message < WM_USER {
         return default_proc(window, message, wparam, lparam);
+    }
+    if message == SET_OVERLAY {
+        // 程序一拿到答复就会销毁图标，先取出来再转
+        set_badge(HWND(wparam.0 as _), HICON(lparam.0 as _));
     }
     // SAFETY: 只读查询
     let band = taskbar::explorer().map(|tray| unsafe { GetPropW(tray, w!("TaskbandHWND")) });
@@ -474,8 +546,7 @@ fn on_notify(sender: WPARAM, data: Vec<u8>) -> bool {
         _ => false,
     });
     if changed {
-        // 更新图标常常是删掉再加回来，或者连着改几次，攒一下再说
-        Timer::Publish.start(40);
+        publish_soon();
     }
     changed || accepted == Some(true)
 }
@@ -496,6 +567,133 @@ fn on_locate(data: &[u8]) -> Option<LRESULT> {
     let locate = Locate::parse(data)?;
     let anchor = with(|host| host.area.anchor(&locate.name))?;
     Some(locate.reply(anchor))
+}
+
+fn set_badge(window: HWND, icon: HICON) {
+    let image = icons::from_handle(icon);
+    log::debug!("角标 {window:?} {icon:?}");
+    with(|host| {
+        let old = host.badges.remove(&(window.0 as isize));
+        if let Some(image) = image {
+            let badge = area::renew(old, image);
+            host.badges.insert(window.0 as isize, badge);
+        }
+    });
+    publish_soon();
+}
+
+/// 系统通知任务栏的事：窗口闪了、到前台了。
+fn on_shell_hook(code: u32, window: HWND) {
+    // SAFETY: 取的是正在处理的这条消息投递的时刻
+    let time = unsafe { GetMessageTime() } as u32;
+    match code {
+        HSHELL_FLASH => {
+            let is_new = with(|host| {
+                // 用户正看着它，不用提醒
+                if main_window(window) == host.foreground {
+                    return false;
+                }
+                let is_new = host.flashes.lit(window, time);
+                if is_new {
+                    host.renames
+                        .get_or_insert_with(|| hook(EVENT_OBJECT_NAMECHANGE));
+                }
+                is_new
+            });
+            // SAFETY: 没有约就返回错误
+            let _ = unsafe { KillTimer(Some(TRAY.get()), window.0 as usize) };
+            if is_new {
+                ask_icon(window, false);
+                publish_soon();
+            }
+        }
+        HSHELL_REDRAW => {
+            let patience = with(|host| {
+                let wait = host.flashes.redrawn(window, time);
+                wait.then(|| host.flashes.patience())
+            });
+            if let Some(patience) = patience {
+                // SAFETY: 窗口是本线程的，和线程一样长命
+                unsafe { SetTimer(Some(TRAY.get()), window.0 as usize, patience, None) };
+            }
+        }
+        HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => on_foreground(window),
+        _ => {}
+    }
+}
+
+/// 窗口灭了之后一直没再亮。
+fn on_still_dark(window: HWND) {
+    // SAFETY: 是自己的定时器
+    let _ = unsafe { KillTimer(Some(TRAY.get()), window.0 as usize) };
+    if with(|host| host.flashes.is_suspicious(window)) {
+        ask_icon(window, true);
+    }
+}
+
+/// 问窗口现在用的小图标，答复交给 [`on_icon`]。不能等：它可能正忙。
+fn ask_icon(window: HWND, settling: bool) {
+    // SAFETY: 回调由本线程的消息循环派发，不带指针
+    let asked = unsafe {
+        SendMessageCallbackW(
+            window,
+            WM_GETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(0),
+            Some(on_icon),
+            settling as usize,
+        )
+    };
+    if let Err(error) = asked {
+        log::debug!("问不到窗口 {window:?} 的图标：{error}");
+    }
+}
+
+extern "system" fn on_icon(window: HWND, _: u32, settling: usize, icon: LRESULT) {
+    let stopped = with(|host| {
+        if settling != 0 {
+            return host.flashes.settle(window, icon.0);
+        }
+        host.flashes.remember_icon(window, icon.0);
+        false
+    });
+    if stopped {
+        publish_soon();
+    }
+}
+
+/// 到了前台的窗口不用再提醒。`reported` 是事件里说的；切换途中系统有一瞬间没有前台窗口，这时以它为准。
+fn on_foreground(reported: HWND) {
+    // SAFETY: 只读查询
+    let current = unsafe { GetForegroundWindow() };
+    let window = if current.is_invalid() {
+        reported
+    } else {
+        current
+    };
+    let main = main_window(window);
+    let cleared = with(|host| {
+        host.foreground = main;
+        host.flashes.clear(window) | host.flashes.clear(main)
+    });
+    if cleared {
+        publish_soon();
+    }
+}
+
+/// 对话框归到它的主窗口。
+fn main_window(window: HWND) -> HWND {
+    // SAFETY: 只读查询；窗口无效时返回空
+    unsafe { GetAncestor(window, GA_ROOTOWNER) }
+}
+
+/// 窗口闪烁时亮和灭的间隔（毫秒），系统让它和光标闪得一样快。用户不让光标闪时按默认值算。
+fn blink_time() -> u32 {
+    // SAFETY: 只读查询
+    match unsafe { GetCaretBlinkTime() } {
+        0 | INFINITE => 530,
+        time => time,
+    }
 }
 
 fn on_timer(timer: Timer) {
@@ -534,17 +732,27 @@ extern "system" fn on_event(
     _: u32,
     _: u32,
 ) {
+    let is_window = object == OBJID_WINDOW.0 && child == 0;
     match event {
-        EVENT_OBJECT_DESTROY if object == OBJID_WINDOW.0 && child == 0 => {
-            let changed = with(|host| host.area.retain_owners(|owner| owner != window));
+        EVENT_OBJECT_DESTROY if is_window => {
+            let changed = with(|host| {
+                host.area.retain_owners(|owner| owner != window)
+                    | host.badges.remove(&(window.0 as isize)).is_some()
+                    | host.flashes.clear(window)
+            });
             if changed {
-                Timer::Publish.start(40);
+                publish_soon();
             }
         }
+        EVENT_OBJECT_NAMECHANGE if is_window => with(|host| host.flashes.renamed(window)),
         // 顶层窗口换了上下顺序。前台变化也看一眼：任务栏从更高的层级放下来时没有换序的事件
         // SAFETY: 只读查询
         EVENT_OBJECT_REORDER if window != unsafe { GetDesktopWindow() } => {}
-        EVENT_OBJECT_REORDER | EVENT_SYSTEM_FOREGROUND => raise(),
+        EVENT_OBJECT_REORDER => raise(),
+        EVENT_SYSTEM_FOREGROUND => {
+            on_foreground(window);
+            raise();
+        }
         _ => {}
     }
 }
@@ -557,7 +765,7 @@ fn on_input(id: u32, input: TrayInput, anchor: RECT) {
     // SAFETY: 只读查询
     if !unsafe { IsWindow(Some(contact.owner)) }.as_bool() {
         with(|host| host.area.retain_owners(|owner| owner != contact.owner));
-        return Timer::Publish.start(40);
+        return publish_soon();
     }
     if input != TrayInput::Move && !matches!(input, TrayInput::Up(_)) {
         Timer::Hover.stop();
@@ -569,7 +777,7 @@ fn on_input(id: u32, input: TrayInput, anchor: RECT) {
             before.tell(NIN_POPUPCLOSE);
         }
         if input == TrayInput::Enter {
-            Timer::Hover.start(hover_time());
+            Timer::Hover.start(mouse::hover_time());
         }
     }
     if !matches!(input, TrayInput::Enter | TrayInput::Move | TrayInput::Leave) {
@@ -580,76 +788,42 @@ fn on_input(id: u32, input: TrayInput, anchor: RECT) {
     }
 }
 
-/// 鼠标停多久算悬停（毫秒），用户可以在系统里改。
-fn hover_time() -> u32 {
-    let mut time = 400u32;
-    // SAFETY: 写入的是一个 u32；失败时用默认值
-    let _ = unsafe {
-        SystemParametersInfoW(
-            SPI_GETMOUSEHOVERTIME,
-            0,
-            Some((&raw mut time).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    time
-}
-
-impl Contact {
-    /// 不等程序处理完：它可能正忙，也可能就此弹出菜单、很久才返回。
-    fn tell(&self, message: u32) {
-        if self.callback == 0 {
-            return;
-        }
-        let at = cursor_in(self.anchor);
-        let (wparam, lparam) = mouse::parameters(message, self.version, self.uid, at);
-        // SAFETY: 只是发消息，窗口没了就返回错误
-        let sent = unsafe { SendNotifyMessageW(self.owner, self.callback, wparam, lparam) };
-        if let Err(error) = sent {
-            log::debug!("消息 {message:#x} 没能发给 {:?}：{error}", self.owner);
-        }
-    }
-
-    /// 允许程序把自己切到前台，否则它弹出的菜单点别处关不掉。鼠标点的是 dock，这个权利在我们手上，每点一次
-    /// 都要重新给。
-    fn yield_foreground(&self) {
-        let mut process = 0;
-        // SAFETY: 只读查询；放弃的只是本进程的权利
-        let allowed = unsafe {
-            GetWindowThreadProcessId(self.owner, Some(&mut process));
-            AllowSetForegroundWindow(process)
-        };
-        if let Err(error) = allowed {
-            log::debug!("没能把前台让给进程 {process}：{error}");
-        }
-    }
-}
-
-/// 光标的位置，限制在图标范围内：图标会放大、挪动，处理到这里时光标也可能已经移开。
-fn cursor_in(rect: RECT) -> POINT {
-    let mut at = POINT {
-        x: i32::midpoint(rect.left, rect.right),
-        y: i32::midpoint(rect.top, rect.bottom),
-    };
-    // SAFETY: 写入的是一个 POINT；取不到就用图标正中
-    let _ = unsafe { GetCursorPos(&mut at) };
-    POINT {
-        x: at.x.min(rect.right - 1).max(rect.left),
-        y: at.y.min(rect.bottom - 1).max(rect.top),
-    }
-}
-
 impl Host {
     fn publish(&mut self) {
         // 窗口销毁的事件偶尔会漏，这里再确认一遍
         // SAFETY: 只读查询
-        self.area
-            .retain_owners(|owner| unsafe { IsWindow(Some(owner)) }.as_bool());
+        let exists = |window| unsafe { IsWindow(Some(window)) }.as_bool();
+        self.area.retain_owners(exists);
+        self.badges.retain(|window, _| exists(HWND(*window as _)));
+        self.flashes.retain(exists);
+
         let icons = self.area.list(&self.settings);
-        if icons != self.sent {
-            self.sent.clone_from(&icons);
+        if icons != self.sent_icons {
+            self.sent_icons.clone_from(&icons);
             // 主循环退出后没人收，忽略
             let _ = self.events.send(Event::Tray(icons));
+        }
+
+        let badges = self.badges.iter().map(|(window, badge)| {
+            let mark = Mark {
+                badge: Some(badge.clone()),
+                alert: 0,
+            };
+            (*window, mark)
+        });
+        let mut marks: Marks = badges.collect();
+        for (window, alert) in self.flashes.alerts() {
+            marks.entry(window).or_default().alert = alert;
+        }
+        if marks != self.sent_marks {
+            self.sent_marks.clone_from(&marks);
+            let _ = self.events.send(Event::Marks(marks));
+        }
+        if self.flashes.is_empty()
+            && let Some(hook) = self.renames.take()
+        {
+            // SAFETY: 是本线程装的
+            let _ = unsafe { UnhookWinEvent(hook) };
         }
     }
 }

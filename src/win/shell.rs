@@ -526,7 +526,7 @@ fn is_system_ui(window: HWND) -> bool {
 }
 
 /// 会出现在任务栏上的窗口。参数取自 [`visible_windows`]。
-fn is_app_window(window: HWND) -> bool {
+pub(super) fn is_app_window(window: HWND) -> bool {
     // SAFETY: 全是只读查询
     unsafe {
         let style = ex_style(window);
