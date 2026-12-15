@@ -18,56 +18,40 @@ use super::{Change, Volume, Waker};
 pub struct Speaker {
     devices: IMMDeviceEnumerator,
     /// 系统不一定替我们留着回调对象，自己拿住
-    _switched: IMMNotificationClient,
-    changed: IAudioEndpointVolumeCallback,
-    /// 当前的默认播放设备，没有就为空
-    endpoint: Option<IAudioEndpointVolume>,
+    switched: IMMNotificationClient,
+    /// 默认播放设备和它的音量回调，没有设备时为空
+    endpoint: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
 }
 
 impl Speaker {
+    /// 连上现在的默认播放设备。换了设备就要重新建一个。
     pub fn new(waker: Waker) -> Result<Self> {
         let switched: IMMNotificationClient = Listener(waker).into();
         // SAFETY: 标准的 COM 调用，本线程已初始化 COM；回调对象和 Speaker 一样长命
-        let devices: IMMDeviceEnumerator = unsafe {
+        unsafe {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             devices.RegisterEndpointNotificationCallback(&switched)?;
-            devices
-        };
-        Ok(Self {
-            devices,
-            _switched: switched,
-            changed: Listener(waker).into(),
-            endpoint: None,
-        })
-    }
-
-    /// 没有设备，或者它的服务断了，需要再找一次。
-    pub fn is_lost(&self) -> bool {
-        self.endpoint.is_none()
-    }
-
-    /// 换成现在的默认播放设备。
-    pub fn reopen(&mut self) {
-        // SAFETY: 标准的 COM 调用
-        unsafe {
-            if let Some(old) = self.endpoint.take() {
-                let _ = old.UnregisterControlChangeNotify(&self.changed);
-            }
-            let open = || -> Result<IAudioEndpointVolume> {
-                let device = self.devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let open = || -> Result<_> {
+                let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
                 let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-                endpoint.RegisterControlChangeNotify(&self.changed)?;
-                Ok(endpoint)
+                let changed: IAudioEndpointVolumeCallback = Listener(waker).into();
+                endpoint.RegisterControlChangeNotify(&changed)?;
+                Ok((endpoint, changed))
             };
-            self.endpoint = open()
+            let endpoint = open()
                 .inspect_err(|error| log::debug!("没有播放设备：{error}"))
                 .ok();
+            Ok(Self {
+                devices,
+                switched,
+                endpoint,
+            })
         }
     }
 
-    pub fn read(&mut self) -> Option<Volume> {
-        let endpoint = self.endpoint.as_ref()?;
+    pub fn read(&self) -> Option<Volume> {
+        let (endpoint, _) = self.endpoint.as_ref()?;
         // SAFETY: 标准的 COM 调用
         let read = || unsafe {
             Result::Ok(Volume {
@@ -75,13 +59,22 @@ impl Speaker {
                 muted: endpoint.GetMute()?.as_bool(),
             })
         };
-        match read() {
-            Ok(volume) => Some(volume),
-            Err(error) => {
-                log::debug!("读不到音量：{error}");
-                self.endpoint = None;
-                None
+        read()
+            .inspect_err(|error| log::debug!("读不到音量：{error}"))
+            .ok()
+    }
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        // SAFETY: 退订的都是自己登记过的
+        unsafe {
+            if let Some((endpoint, changed)) = &self.endpoint {
+                let _ = endpoint.UnregisterControlChangeNotify(changed);
             }
+            let _ = self
+                .devices
+                .UnregisterEndpointNotificationCallback(&self.switched);
         }
     }
 }

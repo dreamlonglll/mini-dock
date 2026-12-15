@@ -88,6 +88,11 @@ fn press_start_button() -> anyhow::Result<()> {
     // SAFETY: 标准的 COM 调用，本线程已初始化 COM；成功时 object 是一份归我们的引用
     unsafe {
         let button = FindWindowExW(Some(taskbar), None, w!("Start"), None)?;
+        if !taskbar::responds(button) {
+            // “按下”没有时限，会陪着它一起卡住；模拟 Win 键也得靠它，一样没用
+            log::warn!("Explorer 没有答复，不打开开始菜单了");
+            return Ok(());
+        }
         AccessibleObjectFromWindow(
             button,
             OBJID_CLIENT.0 as u32,
