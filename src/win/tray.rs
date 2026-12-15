@@ -2,6 +2,7 @@
 
 mod area;
 mod flash;
+mod front;
 mod host;
 mod mouse;
 mod relay;

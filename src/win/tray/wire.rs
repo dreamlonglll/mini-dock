@@ -10,8 +10,9 @@ use windows::{
         Foundation::{HWND, LRESULT, RECT},
         UI::{
             Shell::{
-                NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_STATE, NIF_TIP, NIS_HIDDEN,
-                NIS_SHAREDICON, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE, NOTIFY_ICON_STATE,
+                NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_STATE, NIF_TIP,
+                NIM_MODIFY, NIS_HIDDEN, NIS_SHAREDICON, NOTIFY_ICON_DATA_FLAGS,
+                NOTIFY_ICON_MESSAGE, NOTIFY_ICON_STATE,
             },
             WindowsAndMessaging::HICON,
         },
@@ -62,14 +63,31 @@ pub struct Notify {
     pub exe: String,
 }
 
+/// 这条消息要对哪个图标做什么。
+pub fn subject(data: &[u8]) -> Option<(NOTIFY_ICON_MESSAGE, Name)> {
+    let given = flags(data).contains(NIF_GUID);
+    let data = Reader(data);
+    if data.u32(0x00)? != SIGNATURE {
+        return None;
+    }
+    let name = Name {
+        owner: HWND(handle(data.u32(0x0C)?)),
+        uid: data.u32(0x10)?,
+        guid: data.guid(0x3B0)?.filter(|_| given),
+    };
+    Some((NOTIFY_ICON_MESSAGE(data.u32(0x04)?), name))
+}
+
+fn flags(data: &[u8]) -> NOTIFY_ICON_DATA_FLAGS {
+    NOTIFY_ICON_DATA_FLAGS(Reader(data).u32(0x14).unwrap_or_default())
+}
+
 impl Notify {
     pub fn parse(data: &[u8]) -> Option<Self> {
-        let data = Reader(data);
-        if data.u32(0x00)? != SIGNATURE {
-            return None;
-        }
-        let flags = NOTIFY_ICON_DATA_FLAGS(data.u32(0x14)?);
+        let (action, name) = subject(data)?;
+        let flags = flags(data);
         let given = |flag| flags.contains(flag);
+        let data = Reader(data);
         let state = data.u32(0x120)?;
         let mask = if given(NIF_STATE) {
             NOTIFY_ICON_STATE(data.u32(0x124)?)
@@ -78,12 +96,8 @@ impl Notify {
         };
         let has_state = |bit: NOTIFY_ICON_STATE| state & bit.0 != 0;
         Some(Self {
-            action: NOTIFY_ICON_MESSAGE(data.u32(0x04)?),
-            name: Name {
-                owner: HWND(handle(data.u32(0x0C)?)),
-                uid: data.u32(0x10)?,
-                guid: data.guid(0x3B0)?.filter(|_| given(NIF_GUID)),
-            },
+            action,
+            name,
             callback: given(NIF_MESSAGE).then_some(data.u32(0x18)?),
             icon: given(NIF_ICON).then_some(HICON(handle(data.u32(0x1C)?))),
             tip: given(NIF_TIP).then_some(data.text(0x20, 128)?),
@@ -96,11 +110,47 @@ impl Notify {
     }
 }
 
+/// 一条什么都不改的更新，Explorer 收下就说明它那里有这个图标。`show_tip` 要照图标现在的来：Explorer 每次更新都
+/// 会重设它。
+pub fn probe(name: &Name, show_tip: bool) -> Vec<u8> {
+    let mut data = vec![0; 0x5CC];
+    let mut flags = NOTIFY_ICON_DATA_FLAGS(0);
+    if show_tip {
+        flags |= NIF_SHOWTIP;
+    }
+    if let Some(guid) = name.guid {
+        flags |= NIF_GUID;
+        put(&mut data, 0x3B0, guid.data1);
+        put(
+            &mut data,
+            0x3B4,
+            guid.data2 as u32 | (guid.data3 as u32) << 16,
+        );
+        data[0x3B8..0x3C0].copy_from_slice(&guid.data4);
+    }
+    for (at, value) in [
+        (0x00, SIGNATURE),
+        (0x04, NIM_MODIFY.0),
+        (0x08, 0x3BC),
+        (0x0C, name.owner.0 as u32),
+        (0x10, name.uid),
+        (0x14, flags.0),
+    ] {
+        put(&mut data, at, value);
+    }
+    data
+}
+
+/// 太短的数据不动。
+fn put(data: &mut [u8], at: usize, value: u32) {
+    if let Some(bytes) = data.get_mut(at..at + 4) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 /// 把消息改成另一种操作，其余不动。
 pub fn set_action(data: &mut [u8], action: NOTIFY_ICON_MESSAGE) {
-    if let Some(bytes) = data.get_mut(0x04..0x08) {
-        bytes.copy_from_slice(&action.0.to_le_bytes());
-    }
+    put(data, 0x04, action.0);
 }
 
 /// 换掉消息里的图标句柄：托盘图标和气泡里的大图标。`replace` 返回 `None` 就维持原样。
@@ -110,9 +160,58 @@ pub fn replace_icons(data: &mut [u8], mut replace: impl FnMut(HICON) -> Option<H
         if icon != 0
             && let Some(new) = replace(HICON(handle(icon)))
         {
-            data[at..at + 4].copy_from_slice(&(new.0 as u32).to_le_bytes());
+            put(data, at, new.0 as u32);
         }
     }
+}
+
+/// 带不带气泡通知。
+pub fn has_balloon(data: &[u8]) -> bool {
+    flags(data).contains(NIF_INFO)
+}
+
+pub fn drop_balloon(data: &mut [u8]) {
+    put(data, 0x14, flags(data).0 & !NIF_INFO.0);
+}
+
+/// 把同一个图标后一次的更新并进前一次，和先后各发一次效果相同。返回并没并：两次都带气泡的并不了，那是两条通知。
+pub fn merge(older: &mut [u8], newer: &[u8]) -> bool {
+    let (before, after) = (flags(older), flags(newer));
+    let alike = subject(newer).is_some_and(|(action, _)| action == NIM_MODIFY)
+        && subject(older) == subject(newer)
+        && older.len() == newer.len()
+        && older.len() >= 0x3C4;
+    if !alike || before.contains(NIF_INFO) && after.contains(NIF_INFO) {
+        return false;
+    }
+    // 各个标志管着哪几段。气泡的文字、时限、标题、样式连在一起，大图标在末尾
+    for (flag, start, end) in [
+        (NIF_MESSAGE, 0x18, 0x1C),
+        (NIF_ICON, 0x1C, 0x20),
+        (NIF_TIP, 0x20, 0x120),
+        (NIF_INFO, 0x128, 0x3B0),
+        (NIF_INFO, 0x3C0, 0x3C4),
+    ] {
+        if after.contains(flag) {
+            older[start..end].copy_from_slice(&newer[start..end]);
+        }
+    }
+    if after.contains(NIF_STATE) {
+        // 状态和它的掩码：只有掩码里有的位算数
+        let read = |data: &[u8], at| Reader(data).u32(at).unwrap_or_default();
+        let mask = read(newer, 0x124);
+        let kept = if before.contains(NIF_STATE) {
+            read(older, 0x124) & !mask
+        } else {
+            0
+        };
+        let state = read(older, 0x120) & kept | read(newer, 0x120) & mask;
+        put(older, 0x120, state);
+        put(older, 0x124, kept | mask);
+    }
+    // 要不要标准提示每次都算数，没带就是不要
+    put(older, 0x14, before.0 & !NIF_SHOWTIP.0 | after.0);
+    true
 }
 
 /// 一次 `Shell_NotifyIconGetRect` 调用会发来两条：先问尺寸，再问左上角。
@@ -197,7 +296,7 @@ impl Reader<'_> {
 
 #[cfg(test)]
 pub mod tests {
-    use windows::Win32::UI::Shell::{NIM_ADD, NIM_MODIFY, NIM_SETVERSION};
+    use windows::Win32::UI::Shell::{NIM_ADD, NIM_SETVERSION};
 
     use super::*;
 
@@ -351,6 +450,105 @@ pub mod tests {
         set_action(&mut short, NIM_MODIFY);
         replace_icons(&mut short, |_| unreachable!());
         assert_eq!(short, [1, 2, 3]);
+    }
+
+    #[test]
+    fn 探问图标还在不在() {
+        let name = Name {
+            owner: HWND(-0x7FFE_FFFEisize as _),
+            uid: 7,
+            guid: Some(SAMPLE_GUID),
+        };
+        let notify = Notify::parse(&probe(&name, true)).unwrap();
+        assert_eq!((notify.action, notify.name), (NIM_MODIFY, name));
+        assert!(notify.show_tip);
+        // 别的什么都不改
+        assert_eq!((notify.callback, notify.icon), (None, None));
+        assert_eq!((notify.tip, notify.hidden), (None, None));
+
+        let name = Name { guid: None, ..name };
+        let data = probe(&name, false);
+        assert_eq!(subject(&data), Some((NIM_MODIFY, name)));
+        assert_eq!(flags(&data).0, 0);
+    }
+
+    fn update(flags: NOTIFY_ICON_DATA_FLAGS) -> Packet {
+        Packet::notify(NIM_MODIFY, flags).u32(0x0C, 0x1234)
+    }
+
+    #[test]
+    fn 两次更新并成一次() {
+        let Packet(mut data) = update(NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP)
+            .u32(0x18, 0x8001)
+            .text(0x20, "长一些的旧提示");
+        let icon = update(NIF_ICON).u32(0x1C, 0xABCD).u32(0x18, 0x9999);
+        assert!(merge(&mut data, &icon.0));
+        let notify = Notify::parse(&data).unwrap();
+        assert_eq!(notify.callback, Some(0x8001));
+        assert_eq!(notify.icon, Some(HICON(0xABCD as _)));
+        assert_eq!(notify.tip.as_deref(), Some("长一些的旧提示"));
+        assert!(!notify.show_tip);
+
+        let tip = update(NIF_TIP | NIF_SHOWTIP).text(0x20, "新提示");
+        assert!(merge(&mut data, &tip.0));
+        let notify = Notify::parse(&data).unwrap();
+        assert_eq!(notify.tip.as_deref(), Some("新提示"));
+        assert_eq!(notify.icon, Some(HICON(0xABCD as _)));
+        assert!(notify.show_tip);
+    }
+
+    #[test]
+    fn 状态按位合并() {
+        let state = |state: u32, mask: u32| update(NIF_STATE).u32(0x120, state).u32(0x124, mask);
+        let merged = |Packet(mut older): Packet, newer: Packet| {
+            assert!(merge(&mut older, &newer.0));
+            let read = |at| Reader(&older).u32(at).unwrap();
+            (read(0x120), read(0x124))
+        };
+        assert_eq!(merged(state(1, 1), state(2, 2)), (3, 3));
+        assert_eq!(merged(state(3, 3), state(0, 1)), (2, 3));
+        // 前一次没声明，里面的就不算数
+        let undeclared = update(NIF_TIP).u32(0x120, 2).u32(0x124, 2);
+        assert_eq!(merged(undeclared, state(1, 1)), (1, 1));
+        assert_eq!(merged(state(1, 1), update(NIF_TIP)), (1, 1));
+    }
+
+    #[test]
+    fn 气泡不能并掉() {
+        let balloon = |text| update(NIF_INFO).text(0x128, text).u32(0x3C0, 0x77);
+        let Packet(mut data) = balloon("第一条");
+        assert!(!merge(&mut data, &balloon("第二条").0));
+        // 只有一次带气泡的可以并，不管先后
+        assert!(merge(&mut data, &update(NIF_ICON).u32(0x1C, 5).0));
+        assert!(has_balloon(&data));
+        assert_eq!(Notify::parse(&data).unwrap().icon, Some(HICON(5 as _)));
+        let Packet(mut data) = update(NIF_TIP).text(0x20, "提示");
+        assert!(merge(&mut data, &balloon("第三条").0));
+        assert_eq!(Reader(&data).text(0x128, 256).unwrap(), "第三条");
+        assert_eq!(Reader(&data).u32(0x3C0), Some(0x77));
+
+        drop_balloon(&mut data);
+        assert!(!has_balloon(&data));
+        assert_eq!(Notify::parse(&data).unwrap().tip.unwrap(), "提示");
+    }
+
+    #[test]
+    fn 不是一回事的不合并() {
+        let Packet(mut data) = update(NIF_TIP);
+        let others = [
+            update(NIF_TIP).u32(0x10, 9),
+            update(NIF_TIP | NIF_GUID).bytes(0x3B0, &GUID_BYTES),
+            Packet::notify(NIM_ADD, NIF_TIP).u32(0x0C, 0x1234),
+            Packet(update(NIF_TIP).0[..0x3C4].to_vec()),
+            Packet(Vec::new()),
+        ];
+        for Packet(mut other) in others {
+            assert!(!merge(&mut data, &other));
+            assert!(!merge(&mut other, &data));
+        }
+        // 两次都是添加也不行
+        let Packet(mut add) = Packet::notify(NIM_ADD, NIF_TIP);
+        assert!(!merge(&mut add, &Packet::notify(NIM_ADD, NIF_TIP).0));
     }
 
     #[test]
