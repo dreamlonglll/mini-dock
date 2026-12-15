@@ -13,8 +13,10 @@ use flume::Sender;
 use gpui::RenderImage;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM},
-        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow},
+        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromPoint, MonitorFromWindow,
+        },
         Storage::{
             EnhancedStorage::PKEY_AppUserModel_ID, Packaging::Appx::GetApplicationUserModelId,
         },
@@ -27,14 +29,20 @@ use windows::{
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-            Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+            Shell::{
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+            },
             WindowsAndMessaging::*,
         },
     },
     core::{BOOL, PWSTR, w},
 };
 
-use super::{icons, live, monitor};
+use super::{
+    icons, live,
+    monitor::{self, Monitor},
+};
 use crate::config::Config;
 
 /// Shell 线程和窗口过程发给主循环的事件。
@@ -336,10 +344,11 @@ impl Worker {
         self.foreground_changed(HWND::default());
         // 窗口刚出现时位置可能还没定，安静下来再取一次
         live::refresh();
-        let windows = app_windows();
+        let windows = visible_windows();
 
         let fullscreen = fullscreen_monitors(&windows);
         if fullscreen != self.fullscreen {
+            log::debug!("被全屏占着的屏幕：{fullscreen:x?}");
             self.fullscreen.clone_from(&fullscreen);
             self.send(Event::Fullscreen(fullscreen));
         }
@@ -351,7 +360,7 @@ impl Worker {
         self.icons.retain(|(_, px), _| sizes.contains(px));
         let mut apps: Vec<App> = Vec::new();
         for window in windows {
-            if is_off_taskbar(window) {
+            if !is_app_window(window) || is_off_taskbar(window) {
                 continue;
             }
             let Some(identity) = identify(window) else {
@@ -394,9 +403,7 @@ fn is_own_popup(window: HWND) -> bool {
     // SAFETY: 只读查询
     unsafe {
         GetWindowThreadProcessId(window, Some(&mut process));
-        process == GetCurrentProcessId()
-            && WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32)
-                .contains(WS_EX_TOOLWINDOW)
+        process == GetCurrentProcessId() && ex_style(window).contains(WS_EX_TOOLWINDOW)
     }
 }
 
@@ -452,12 +459,18 @@ fn window_app_id(window: HWND) -> Option<String> {
     }
 }
 
-/// 会出现在任务栏上的窗口，按 Z 序从上到下。
-fn app_windows() -> Vec<HWND> {
+/// 别的程序显示在屏幕上的顶层窗口，按 Z 序从上到下。
+fn visible_windows() -> Vec<HWND> {
     extern "system" fn collect(window: HWND, param: LPARAM) -> BOOL {
         // SAFETY: param 是下面传入的 &mut Vec，EnumWindows 返回前一直有效
         let windows = unsafe { &mut *(param.0 as *mut Vec<HWND>) };
-        if is_app_window(window) {
+        let mut process = 0;
+        // SAFETY: 只读查询
+        let theirs = unsafe {
+            GetWindowThreadProcessId(window, Some(&mut process));
+            process != GetCurrentProcessId() && IsWindowVisible(window).as_bool()
+        };
+        if theirs && !super::is_cloaked(window) && !is_system_ui(window) {
             windows.push(window);
         }
         BOOL(1)
@@ -469,30 +482,38 @@ fn app_windows() -> Vec<HWND> {
     windows
 }
 
+/// 系统自己的界面：桌面、Alt+Tab 和任务视图，还有开始菜单、输入法、表情面板。最后一类显示时
+/// 是一整块屏幕那么大，样式和全屏游戏一样，只能按类名认；UWP 应用的窗口另有外框，不是这个类。
+fn is_system_ui(window: HWND) -> bool {
+    matches!(
+        class_name(window).as_str(),
+        "Progman"
+            | "WorkerW"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+/// 会出现在任务栏上的窗口。参数取自 [`visible_windows`]。
 fn is_app_window(window: HWND) -> bool {
     // SAFETY: 全是只读查询
     unsafe {
-        if !IsWindowVisible(window).as_bool() || GetWindowTextLengthW(window) == 0 {
-            return false;
-        }
-        let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+        let style = ex_style(window);
         let owned = GetWindow(window, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
-        if style.contains(WS_EX_TOOLWINDOW)
-            || (!style.contains(WS_EX_APPWINDOW) && (owned || style.contains(WS_EX_NOACTIVATE)))
-        {
-            return false;
-        }
-        if super::is_cloaked(window) {
-            return false;
-        }
-        let mut process = 0;
-        GetWindowThreadProcessId(window, Some(&mut process));
-        process != GetCurrentProcessId() && class_name(window) != "Progman"
+        GetWindowTextLengthW(window) != 0
+            && !style.contains(WS_EX_TOOLWINDOW)
+            && (style.contains(WS_EX_APPWINDOW) || !(owned || style.contains(WS_EX_NOACTIVATE)))
     }
 }
 
+fn ex_style(window: HWND) -> WINDOW_EX_STYLE {
+    // SAFETY: 只读查询
+    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32)
+}
+
 /// 程序自己用 `ITaskbarList::DeleteTab` 把窗口从任务栏上撤掉了，比如 Electron 的 `skipTaskbar`。
-/// 窗口样式看不出来，系统会在窗口上留这个属性。这种窗口全屏时仍然要让位，所以不并进
+/// 窗口样式看不出来，系统会在窗口上留这个属性。它盖在全屏程序上面时仍然算切出来了，所以不并进
 /// [`is_app_window`]。
 fn is_off_taskbar(window: HWND) -> bool {
     // SAFETY: 只读查询
@@ -506,50 +527,100 @@ fn class_name(window: HWND) -> String {
     String::from_utf16_lossy(&buffer[..length.max(0) as usize])
 }
 
-/// 每块屏幕上最靠前的应用窗口如果是全屏的，这块屏幕就算被占用。
+/// 被全屏程序占着的屏幕（HMONITOR）。
 ///
+/// 每块屏幕从最上面的窗口往下找：先碰到全屏窗口就是被占着，先碰到普通窗口就不是。
 /// 不只看前台窗口：在副屏干活时，主屏上的无边框游戏仍然是全屏。
 fn fullscreen_monitors(windows: &[HWND]) -> Vec<isize> {
-    let mut seen = Vec::new();
-    let mut covered = Vec::new();
-    for &window in windows {
-        // SAFETY: 全是只读查询
-        let (monitor, rect, framed) = unsafe {
-            if IsIconic(window).as_bool() {
-                continue;
-            }
-            let mut rect = RECT::default();
-            if GetWindowRect(window, &mut rect).is_err() {
-                continue;
-            }
-            let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
-            (
-                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-                rect,
-                style.contains(WS_CAPTION),
-            )
-        };
-        if seen.contains(&monitor) {
-            continue;
-        }
-        seen.push(monitor);
-        if let Some(info) = monitor::describe(monitor)
-            && covers(rect, info.bounds, framed)
-        {
-            covered.push(info.handle);
-        }
-    }
-    covered.sort_unstable();
-    covered
+    let exclusive = exclusive_monitor();
+    let mut monitors = monitor::all();
+    monitors.retain(|monitor| {
+        let mut verdicts = windows
+            .iter()
+            .filter_map(|&window| occupies(window, monitor));
+        exclusive == Some(monitor.handle) || verdicts.next() == Some(true)
+    });
+    monitors.iter().map(|monitor| monitor.handle).collect()
 }
 
-/// 带标题栏的最大化窗口在任务栏自动隐藏时也会盖满屏幕，但那不是全屏。
-fn covers(window: RECT, monitor: RECT, framed: bool) -> bool {
-    !framed
-        && window.left <= monitor.left
-        && window.top <= monitor.top
-        && window.right >= monitor.right
-        && window.bottom >= monitor.bottom
+/// 这块屏幕是不是被这个窗口全屏占着。不能说明问题的窗口返回 `None`。
+fn occupies(window: HWND, monitor: &Monitor) -> Option<bool> {
+    // SAFETY: 只读查询
+    let (minimized, nearest) = unsafe {
+        (
+            IsIconic(window).as_bool(),
+            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    if minimized {
+        return None;
+    }
+    if is_fullscreen(window, monitor.bounds) {
+        return Some(true);
+    }
+    // 歌词、性能监视这类置顶小窗飘在游戏上面，不代表已经从游戏切出来
+    let ordinary = is_app_window(window) && !ex_style(window).contains(WS_EX_TOPMOST);
+    (ordinary && nearest.0 as isize == monitor.handle).then_some(false)
+}
+
+fn is_fullscreen(window: HWND, screen: RECT) -> bool {
+    // 录屏、游戏工具的透明浮层也铺满屏幕，但鼠标会穿过去，或者不能激活
+    const OVERLAY: WINDOW_EX_STYLE =
+        WINDOW_EX_STYLE(WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
+    // SAFETY: 全是只读查询；取不到时矩形为空，不会算全屏
+    unsafe {
+        // 程序用 NonRudeHWND 属性声明自己不算全屏，任务栏也认它
+        if (ex_style(window) & OVERLAY).0 != 0 || !GetPropW(window, w!("NonRudeHWND")).is_invalid()
+        {
+            return false;
+        }
+        let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
+        let mut rect = RECT::default();
+        if style.contains(WS_CAPTION) {
+            // 老式的无边框全屏留着标题栏样式，把边框挤到屏幕外面，要看客户区
+            let _ = GetClientRect(window, &mut rect);
+            let mut corners = [
+                POINT::default(),
+                POINT {
+                    x: rect.right,
+                    y: rect.bottom,
+                },
+            ];
+            MapWindowPoints(Some(window), None, &mut corners);
+            let [start, end] = corners;
+            rect = RECT {
+                left: start.x,
+                top: start.y,
+                right: end.x,
+                bottom: end.y,
+            };
+        } else {
+            let _ = GetWindowRect(window, &mut rect);
+        }
+        let resizable = (style & (WS_CAPTION | WS_THICKFRAME)).0 != 0;
+        covers(rect, screen, resizable && IsZoomed(window).as_bool())
+    }
+}
+
+/// 任务栏自动隐藏时，自绘标题栏的程序最大化后也会铺满屏幕，但那不是全屏。
+fn covers(window: RECT, screen: RECT, maximized: bool) -> bool {
+    !maximized
+        && window.left <= screen.left
+        && window.top <= screen.top
+        && window.right >= screen.right
+        && window.bottom >= screen.bottom
+}
+
+/// 有程序用 D3D 独占全屏时，它所在的屏幕。这种窗口的样式和大小不一定看得出来，由系统直接报告。
+fn exclusive_monitor() -> Option<isize> {
+    // SAFETY: 只读查询
+    unsafe {
+        let window = GetForegroundWindow();
+        let exclusive =
+            SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN);
+        (exclusive && !window.is_invalid())
+            .then(|| MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as isize)
+    }
 }
 
 fn activate(window: HWND) {
@@ -635,9 +706,11 @@ mod tests {
     fn 全屏判定() {
         let screen = rect(-2560, -240, 0, 1360);
         assert!(covers(screen, screen, false));
-        // 任务栏自动隐藏时的普通最大化窗口：比屏幕还大一圈，但带标题栏
-        let maximized = rect(-2568, -248, 8, 1368);
-        assert!(!covers(maximized, screen, true));
+        // 边框挤到屏幕外面的全屏窗口，和任务栏自动隐藏时的普通最大化窗口一样大
+        let oversized = rect(-2568, -248, 8, 1368);
+        assert!(covers(oversized, screen, false));
+        assert!(!covers(oversized, screen, true));
         assert!(!covers(rect(-2560, -240, 0, 1300), screen, false));
+        assert!(!covers(RECT::default(), screen, false));
     }
 }
