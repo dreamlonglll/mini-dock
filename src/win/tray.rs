@@ -1,5 +1,8 @@
 //! 接管系统托盘，顺带收下程序发给任务栏的角标和“请求注意”。
 
+mod mouse;
+mod wire;
+
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
