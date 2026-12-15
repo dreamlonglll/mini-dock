@@ -430,8 +430,10 @@ extern "system" fn tray_proc(
         // 程序可能想关掉或显示任务栏，我们只是个替身，不能跟着没了或露出来
         WM_CLOSE => LRESULT(0),
         WM_WINDOWPOSCHANGING => {
-            // SAFETY: 这条消息的 lparam 是系统给的 WINDOWPOS
-            unsafe { (*(lparam.0 as *mut WINDOWPOS)).flags &= !SWP_SHOWWINDOW };
+            // SAFETY: 这条消息的 lparam 是系统给的 WINDOWPOS，别的程序发来的也由系统复制过来
+            if let Some(position) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
+                position.flags &= !SWP_SHOWWINDOW;
+            }
             LRESULT(0)
         }
         _ if message == taskbar_created() => {
