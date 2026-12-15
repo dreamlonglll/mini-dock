@@ -97,6 +97,11 @@ pub fn open(
                         menu.close(cx);
                     }
                 });
+            // Alt+F4 和别的关法一样，也要把前台还回去
+            let menu = cx.weak_entity();
+            window.on_window_should_close(cx, move |_, cx| {
+                menu.update(cx, |menu, cx| menu.close(cx)).is_err()
+            });
             let mut shown = Spring::at(0.0);
             shown.set_target(1.0);
             MenuView {
@@ -127,8 +132,14 @@ pub fn open(
             surface::hwnd(window)
         })
     })?;
-    let popup = Popup::show(hwnd.context("取不到窗口句柄")?, frame, panel, after)?;
-    cx.update(|cx| window.update(cx, |menu, _, _| menu.popup = Some(popup)))?;
+    let popup = Popup::show(hwnd.context("取不到窗口句柄")?, frame, panel, after);
+    cx.update(|cx| {
+        window.update(cx, |menu, window, _| match &popup {
+            Ok(popup) => menu.popup = Some(*popup),
+            Err(_) => window.remove_window(),
+        })
+    })?;
+    popup?;
     Ok(window)
 }
 

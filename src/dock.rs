@@ -876,9 +876,10 @@ impl DockView {
         self.bubble.paint(height - bar, palette, window, cx);
     }
 
-    /// 指着和按着图标时的静态高亮，只在关掉动画时用：平时靠放大和缩小就看得出来。
+    /// 指着和按着图标时的静态高亮，只在关掉动画或者不放大时用：平时靠放大和缩小就看得出来。
     fn highlight(&self, target: &Target) -> f32 {
-        if self.plays || self.hot.as_ref() != Some(target) {
+        let magnifies = self.plays && self.config.animation.magnify > 1.0;
+        if magnifies || self.hot.as_ref() != Some(target) {
             0.0
         } else if self.press.is_some() {
             0.18
