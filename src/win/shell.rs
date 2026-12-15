@@ -13,7 +13,7 @@ use flume::Sender;
 use gpui::RenderImage;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromPoint, MonitorFromWindow,
         },
@@ -435,16 +435,8 @@ fn identify(window: HWND) -> Option<Identity> {
     let (process_id, path) = unsafe {
         GetWindowThreadProcessId(window, Some(&mut process));
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let path = program_path(handle);
         let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let path = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
-        .ok()
-        .map(|()| String::from_utf16_lossy(&buffer[..length as usize]));
         let mut length = buffer.len() as u32;
         let id = GetApplicationUserModelId(handle, &mut length, Some(PWSTR(buffer.as_mut_ptr())))
             .is_ok()
@@ -463,6 +455,29 @@ fn identify(window: HWND) -> Option<Identity> {
         id: app_id.or(path)?.to_lowercase(),
         sources,
     })
+}
+
+/// 窗口所属程序的 exe 路径。
+pub(super) fn program(window: HWND) -> Option<String> {
+    let mut process = 0;
+    // SAFETY: 只读查询，句柄用完即关
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let path = program_path(handle);
+        let _ = CloseHandle(handle);
+        path
+    }
+}
+
+fn program_path(process: HANDLE) -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    let buffer_start = PWSTR(buffer.as_mut_ptr());
+    // SAFETY: 缓冲区大小随参数带过去
+    unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buffer_start, &mut length) }
+        .ok()?;
+    Some(String::from_utf16_lossy(&buffer[..length as usize]))
 }
 
 fn window_app_id(window: HWND) -> Option<String> {

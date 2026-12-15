@@ -1,14 +1,21 @@
 //! 接管系统托盘，顺带收下程序发给任务栏的角标和“请求注意”。
 
+mod area;
+mod host;
 mod mouse;
+mod relay;
+mod settings;
 mod wire;
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use flume::Sender;
 use gpui::RenderImage;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::{
+    Foundation::{LPARAM, RECT, WPARAM},
+    UI::WindowsAndMessaging::PostThreadMessageW,
+};
 
 use super::shell::Event;
 
@@ -58,16 +65,32 @@ pub enum TrayInput {
 
 /// 给托盘线程发指令的句柄。
 #[derive(Clone)]
-pub struct Tray {}
+pub struct Tray {
+    thread: u32,
+    inputs: Sender<host::Input>,
+}
 
 impl Tray {
     /// 开始接管。之后图标有变化就发 [`Event::Tray`]，角标和请求注意有变化就发 [`Event::Marks`]，
     /// 都是完整的一份。
-    pub fn start(_events: Sender<Event>) -> Result<Self> {
-        Ok(Self {})
+    pub fn start(events: Sender<Event>) -> Result<Self> {
+        let (inputs, inbox) = flume::unbounded();
+        let (ready, started) = flume::bounded(1);
+        std::thread::Builder::new()
+            .name("tray".into())
+            .spawn(move || host::run(events, inbox, ready))?;
+        let thread = started.recv().context("托盘线程启动失败")??;
+        Ok(Self { thread, inputs })
     }
 
     /// 把鼠标操作转给图标的主人。`anchor` 是图标此刻在屏幕上的位置（物理像素），程序会拿它摆放自己的
     /// 菜单和面板。
-    pub fn input(&self, _icon: u32, _input: TrayInput, _anchor: RECT) {}
+    pub fn input(&self, icon: u32, input: TrayInput, anchor: RECT) {
+        let _ = self.inputs.send((icon, input, anchor));
+        // SAFETY: 只是投递消息，线程已退出时返回错误
+        let posted = unsafe { PostThreadMessageW(self.thread, host::INPUT, WPARAM(0), LPARAM(0)) };
+        if let Err(error) = posted {
+            log::error!("托盘线程没有响应：{error}");
+        }
+    }
 }

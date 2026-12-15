@@ -27,7 +27,7 @@ pub const LOCATE: usize = 3;
 const SIGNATURE: u32 = 0x3475_3423;
 
 /// 程序怎么称呼它的一个图标：给了 GUID 就只认 GUID，否则认窗口加编号。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Name {
     pub owner: HWND,
     pub uid: u32,
@@ -93,6 +93,25 @@ impl Notify {
             version: data.u32(0x328)?,
             exe: data.text(0x3C4, 260).unwrap_or_default(),
         })
+    }
+}
+
+/// 把消息改成另一种操作，其余不动。
+pub fn set_action(data: &mut [u8], action: NOTIFY_ICON_MESSAGE) {
+    if let Some(bytes) = data.get_mut(0x04..0x08) {
+        bytes.copy_from_slice(&action.0.to_le_bytes());
+    }
+}
+
+/// 换掉消息里的图标句柄：托盘图标和气泡里的大图标。`replace` 返回 `None` 就维持原样。
+pub fn replace_icons(data: &mut [u8], mut replace: impl FnMut(HICON) -> Option<HICON>) {
+    for at in [0x1C, 0x3C0] {
+        let icon = Reader(data).u32(at).unwrap_or_default();
+        if icon != 0
+            && let Some(new) = replace(HICON(handle(icon)))
+        {
+            data[at..at + 4].copy_from_slice(&(new.0 as u32).to_le_bytes());
+        }
     }
 }
 
@@ -314,6 +333,24 @@ pub mod tests {
         let notify = Notify::parse(&data).unwrap();
         assert_eq!(notify.name.owner.0 as isize, -0x7FFE_FFFE);
         assert_eq!(notify.icon.unwrap().0 as isize, -0xFFFF);
+    }
+
+    #[test]
+    fn 改写转发的消息() {
+        let Packet(mut data) = full().u32(0x3C0, 0x77);
+        set_action(&mut data, NIM_MODIFY);
+        replace_icons(&mut data, |icon| {
+            (icon.0 as usize == 0xABCD).then_some(HICON(-2isize as _))
+        });
+        let notify = Notify::parse(&data).unwrap();
+        assert_eq!(notify.action, NIM_MODIFY);
+        assert_eq!(notify.icon, Some(HICON(-2isize as _)));
+        assert_eq!(Reader(&data).u32(0x3C0), Some(0x77));
+        // 太短的数据不动也不崩
+        let mut short = [1, 2, 3];
+        set_action(&mut short, NIM_MODIFY);
+        replace_icons(&mut short, |_| unreachable!());
+        assert_eq!(short, [1, 2, 3]);
     }
 
     #[test]
