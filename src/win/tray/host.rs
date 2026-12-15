@@ -150,6 +150,8 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
     raise();
     // SAFETY: 只读查询
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    // 各个程序有快有慢，第一批多攒一会儿，界面好一次摆齐。之后的变化按平常的节奏发
+    Timer::Publish.start(300);
     announce();
     greet_windows();
     pump(&inbox, changed.as_slice());
