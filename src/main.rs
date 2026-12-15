@@ -1,0 +1,378 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod dock;
+mod layout;
+mod motion;
+mod settings;
+mod win;
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result};
+use flume::{Receiver, Sender};
+use gpui::{
+    AppContext as _, AsyncApp, QuitMode, WindowBackgroundAppearance, WindowHandle, WindowKind,
+    WindowOptions,
+};
+use windows::Win32::Foundation::RECT;
+
+use config::{Config, Monitors};
+use dock::DockView;
+use settings::SettingsView;
+use win::{
+    monitor::{self, Monitor},
+    shell::{self, Event, Shell},
+    surface::{self, Layers, LayersHandle},
+};
+
+fn main() -> Result<()> {
+    let dir = config::dir()?;
+    let config_path = dir.join("config.toml");
+    init_logging(&dir)?;
+
+    let Some(_instance) = win::single_instance()? else {
+        log::warn!("已有一个 mini-dock 在运行，本次退出");
+        return Ok(());
+    };
+    let config = Config::load(&config_path).unwrap_or_else(|error| {
+        log::error!("使用默认配置：{error:#}");
+        // 之后改任何设置都会覆盖这个文件，先留一份
+        let _ = std::fs::copy(&config_path, config_path.with_extension("toml.bak"));
+        Config::default()
+    });
+
+    let (events, inbox) = flume::unbounded();
+    let shell = Shell::start(events.clone())?;
+
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        // 重建窗口时会有一瞬间一个窗口都没有，不能因此退出
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            cx.spawn(async move |cx| {
+                let mut docks = Docks {
+                    shell,
+                    config,
+                    config_path,
+                    revision: 0,
+                    saved: 0,
+                    events,
+                    apps: Vec::new(),
+                    foreground: 0,
+                    fullscreen: Vec::new(),
+                    open: Vec::new(),
+                    settings: None,
+                };
+                docks.rebuild(cx);
+                docks.run(inbox, cx).await;
+                docks.save();
+                docks.close(cx);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    Ok(())
+}
+
+/// release 版没有控制台，日志写到配置目录的 `mini-dock.log`，每次启动重新开始。
+fn init_logging(dir: &Path) -> Result<()> {
+    let path = dir.join("mini-dock.log");
+    let file =
+        std::fs::File::create(&path).with_context(|| format!("创建 {} 失败", path.display()))?;
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,mini_dock=info"),
+    )
+    .target(env_logger::Target::Pipe(Box::new(file)))
+    .init();
+    Ok(())
+}
+
+/// 所有屏幕上的 dock，以及它们共用的状态。
+struct Docks {
+    shell: Shell,
+    config: Config,
+    config_path: PathBuf,
+    /// 配置每改一次加一，`saved` 是已经落盘的那一版
+    revision: u32,
+    saved: u32,
+    events: Sender<Event>,
+    apps: Vec<shell::App>,
+    foreground: isize,
+    fullscreen: Vec<isize>,
+    open: Vec<(Monitor, WindowHandle<DockView>)>,
+    settings: Option<WindowHandle<gpui_component::Root>>,
+}
+
+impl Docks {
+    async fn run(&mut self, inbox: Receiver<Event>, cx: &AsyncApp) {
+        while let Ok(event) = inbox.recv_async().await {
+            match event {
+                Event::Apps(apps) => {
+                    self.apps = apps;
+                    self.each(cx, |view, docks, cx| view.set_apps(&docks.apps, cx));
+                }
+                Event::Foreground(window) => {
+                    self.foreground = window;
+                    self.each(cx, |view, docks, cx| {
+                        view.set_foreground(docks.foreground, cx);
+                    });
+                }
+                Event::Fullscreen(monitors) => {
+                    self.fullscreen = monitors;
+                    self.update_visibility(cx);
+                }
+                Event::PointerLeft => self.each(cx, |_, _, cx| cx.notify()),
+                Event::Relayout => {
+                    // 一次改动会从每块底板各来一份通知，等系统摆完再处理，并去掉多余的
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    if self.wanted_monitors() != self.monitors() {
+                        self.rebuild(cx);
+                    }
+                }
+                Event::SystemAnimation => {
+                    self.refresh_docks(cx);
+                    // 设置窗口里写着系统开关的当前状态
+                    cx.update(|cx| cx.refresh_windows());
+                }
+                Event::Config(config) => self.apply(config, cx),
+                Event::Settled(revision) => {
+                    if revision == self.revision {
+                        self.save();
+                        self.request_icons();
+                    }
+                }
+                Event::OpenSettings(monitor) => {
+                    if let Err(error) = self.open_settings(monitor, cx) {
+                        log::error!("打开设置窗口失败：{error:#}");
+                    }
+                }
+                Event::Quit => return,
+            }
+        }
+    }
+
+    /// 应用设置窗口里的改动。拖滑块时会连续调用，所以除了换屏幕，其余都原地生效，不重建窗口。
+    fn apply(&mut self, config: Config, cx: &AsyncApp) {
+        let rebuild = config.dock.monitors != self.config.dock.monitors;
+        self.config = config;
+        if rebuild {
+            self.rebuild(cx);
+        } else {
+            for (monitor, layers) in self.layers(cx) {
+                layers.set_frame(surface_frame(&monitor, &self.config));
+            }
+            self.refresh_docks(cx);
+        }
+
+        // 停手一会儿再落盘和重取图标
+        self.revision += 1;
+        let (revision, events) = (self.revision, self.events.clone());
+        let pause = cx.background_executor().timer(Duration::from_millis(300));
+        cx.background_executor()
+            .spawn(async move {
+                pause.await;
+                let _ = events.send(Event::Settled(revision));
+            })
+            .detach();
+    }
+
+    fn save(&mut self) {
+        if self.saved == self.revision {
+            return;
+        }
+        match self.config.save(&self.config_path) {
+            Ok(()) => {
+                self.saved = self.revision;
+                log::info!("已保存 {:?}", self.config);
+            }
+            Err(error) => log::error!("{error:#}"),
+        }
+    }
+
+    /// 动画是否播放。设置窗口里的控件也跟着这个结果走。
+    fn plays(&self, cx: &AsyncApp) -> bool {
+        let plays = self
+            .config
+            .animation
+            .mode
+            .plays(win::system_animations_enabled());
+        cx.update(|cx| cx.set_reduce_motion(!plays));
+        plays
+    }
+
+    fn refresh_docks(&self, cx: &AsyncApp) {
+        let plays = self.plays(cx);
+        self.each(cx, |view, docks, cx| {
+            view.set_config(docks.config.clone(), plays, cx);
+        });
+    }
+
+    fn open_settings(&mut self, monitor: isize, cx: &AsyncApp) -> Result<()> {
+        if let Some(window) = &self.settings {
+            let activated =
+                cx.update(|cx| window.update(cx, |_, window, _| window.activate_window()));
+            // 已经关掉的窗口会更新失败，往下重新打开
+            if activated.is_ok() {
+                return Ok(());
+            }
+        } else {
+            // 组件库只有设置窗口用，第一次打开时才初始化
+            cx.update(gpui_component::init);
+        }
+        // 初始化会按系统开关改写动画开关，改回我们自己的
+        self.plays(cx);
+
+        let dock = self.open.iter().find(|(m, _)| m.handle == monitor);
+        let (config, events) = (self.config.clone(), self.events.clone());
+        let options = cx.update(|cx| {
+            let display = dock.and_then(|(_, dock)| {
+                let display = dock.update(cx, |_, window, cx| window.display(cx));
+                Some(display.ok()??.id())
+            });
+            settings::window_options(display, cx)
+        });
+        self.settings = Some(cx.open_window(options, move |window, cx| {
+            SettingsView::build(config, events, window, cx)
+        })?);
+        Ok(())
+    }
+
+    fn each(&self, cx: &AsyncApp, f: impl Fn(&mut DockView, &Self, &mut gpui::Context<DockView>)) {
+        cx.update(|cx| {
+            for (_, window) in &self.open {
+                if let Err(error) = window.update(cx, |view, _, cx| f(view, self, cx)) {
+                    log::error!("更新 dock 失败：{error:#}");
+                }
+            }
+        });
+    }
+
+    fn wanted_monitors(&self) -> Vec<Monitor> {
+        let mut monitors = monitor::all();
+        if self.config.dock.monitors == Monitors::Primary {
+            monitors.retain(|monitor| monitor.primary);
+        }
+        monitors
+    }
+
+    fn monitors(&self) -> Vec<Monitor> {
+        self.open.iter().map(|(monitor, _)| *monitor).collect()
+    }
+
+    fn close(&mut self, cx: &AsyncApp) {
+        for (_, window) in self.open.drain(..) {
+            // 底板要在 gpui 的 update 之外销毁，所以先取出来
+            let layers = cx.update(|cx| {
+                window.update(cx, |view, window, _| {
+                    window.remove_window();
+                    view.detach()
+                })
+            });
+            drop(layers);
+        }
+    }
+
+    fn rebuild(&mut self, cx: &AsyncApp) {
+        self.close(cx);
+        let plays = self.plays(cx);
+        for monitor in self.wanted_monitors() {
+            match self.open_dock(monitor, plays, cx) {
+                Ok(window) => self.open.push((monitor, window)),
+                Err(error) => log::error!("在 {monitor:?} 上创建 dock 失败：{error:#}"),
+            }
+        }
+        self.each(cx, |view, docks, cx| {
+            view.set_foreground(docks.foreground, cx);
+            if !docks.apps.is_empty() {
+                view.set_apps(&docks.apps, cx);
+            }
+        });
+        self.update_visibility(cx);
+        self.request_icons();
+    }
+
+    /// 让 Shell 线程按当前的图标大小和各屏缩放准备图标。
+    fn request_icons(&self) {
+        let mut sizes: Vec<u32> = self
+            .open
+            .iter()
+            .map(|(monitor, _)| dock::icon_px(&self.config, monitor.scale))
+            .collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        self.shell.set_icon_sizes(sizes);
+    }
+
+    fn open_dock(
+        &self,
+        monitor: Monitor,
+        plays: bool,
+        cx: &AsyncApp,
+    ) -> Result<WindowHandle<DockView>> {
+        let view = DockView::new(
+            self.shell.clone(),
+            self.config.clone(),
+            plays,
+            monitor.scale,
+        );
+        let options = WindowOptions {
+            titlebar: None,
+            focus: false,
+            // 显示之前要先改样式和位置，由 Layers 负责显示
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            // dock 从不激活，默认的失焦限帧会把动画压到 30fps
+            inactive_frame_interval: None,
+            ..Default::default()
+        };
+        let window = cx.open_window(options, move |_, cx| cx.new(|_| view))?;
+
+        let hwnd = cx.update(|cx| window.update(cx, |_, window, _| surface::hwnd(window)))?;
+        let layers = Layers::new(
+            hwnd.context("取不到窗口句柄")?,
+            surface_frame(&monitor, &self.config),
+            self.events.clone(),
+        )?;
+        cx.update(|cx| window.update(cx, |view, _, cx| view.attach(layers, cx)))?;
+        Ok(window)
+    }
+
+    /// 各屏的窗口句柄。显隐和移动会同步进入 gpui 的窗口过程，必须在 update 之外做，所以先取出来。
+    fn layers(&self, cx: &AsyncApp) -> Vec<(Monitor, LayersHandle)> {
+        cx.update(|cx| {
+            let handles = self.open.iter().filter_map(|(monitor, window)| {
+                let view = window.read(cx).ok()?;
+                Some((*monitor, view.layers()?.handle()))
+            });
+            handles.collect()
+        })
+    }
+
+    fn update_visibility(&self, cx: &AsyncApp) {
+        for (monitor, layers) in self.layers(cx) {
+            layers.set_visible(!self.fullscreen.contains(&monitor.handle));
+        }
+    }
+}
+
+/// 图标层窗口的位置：横贯工作区，底边离工作区底部 `gap`。
+fn surface_frame(monitor: &Monitor, config: &Config) -> RECT {
+    let metrics = dock::metrics(config);
+    let bottom = monitor.work.bottom - (config.dock.gap * monitor.scale).round() as i32;
+    RECT {
+        left: monitor.work.left,
+        right: monitor.work.right,
+        top: bottom - (metrics.surface_height() * monitor.scale).round() as i32,
+        bottom,
+    }
+}

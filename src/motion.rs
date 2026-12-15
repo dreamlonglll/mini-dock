@@ -1,0 +1,217 @@
+//! 动效参数与弹簧。
+//!
+//! dock 每天要用上百次，所以：悬停放大 1:1 跟手，点击立即生效不等动画，常用动作不带回弹。
+//! 只有少见的“新图标出现”留一点点过冲。
+//!
+//! 弹簧由本模块自己推进，不经过 gpui 的 `App::reduce_motion`，因此播不播只由
+//! [`crate::config::AnimationMode`] 决定。
+
+use gpui::{SpringConfig, SpringState};
+
+/// 弹簧参数，按“响应时间 + 阻尼比”描述，比刚度/阻尼直观。
+#[derive(Debug, Clone, Copy)]
+pub struct Token {
+    /// 大致的完成时间（秒）
+    response: f32,
+    /// 阻尼比：1 无回弹，越小越弹
+    damping: f32,
+}
+
+/// 指针移入，放大展开
+pub const HOVER_IN: Token = Token::new(0.20, 1.0);
+/// 指针移出，收回
+pub const HOVER_OUT: Token = Token::new(0.26, 1.0);
+/// 按下与松开
+pub const PRESS: Token = Token::new(0.14, 1.0);
+/// 新图标出现：低频，允许约 1% 的过冲
+pub const ENTER: Token = Token::new(0.36, 0.82);
+/// 图标离开：比出现快
+pub const EXIT: Token = Token::new(0.24, 1.0);
+/// 指示条在窗口之间切换
+pub const INDICATOR: Token = Token::new(0.24, 1.0);
+
+/// 按下时图标缩到多小
+pub const PRESSED_SCALE: f32 = 0.94;
+
+impl Token {
+    const fn new(response: f32, damping: f32) -> Self {
+        Self { response, damping }
+    }
+
+    fn config(self) -> SpringConfig {
+        let omega = std::f32::consts::TAU / self.response;
+        SpringConfig::new(omega * omega, 2.0 * self.damping * omega, 1.0)
+    }
+}
+
+/// 一帧的推进参数。
+#[derive(Debug, Clone, Copy)]
+pub struct Tick {
+    /// 已经乘过速度倍率的秒数
+    pub dt: f32,
+    /// 为假时所有弹簧直接到终点
+    pub plays: bool,
+}
+
+/// 一个可打断的标量动画：改目标时位置和速度都接得上，不会跳，也不会从头开始。
+#[derive(Debug, Clone, Copy)]
+pub struct Spring {
+    state: SpringState,
+    target: f32,
+}
+
+impl Spring {
+    pub fn at(value: f32) -> Self {
+        Self {
+            state: SpringState {
+                position: value,
+                velocity: 0.0,
+            },
+            target: value,
+        }
+    }
+
+    pub fn value(&self) -> f32 {
+        self.state.position
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// 不经动画直接改当前值，速度归零。
+    pub fn jump(&mut self, value: f32) {
+        *self = Self {
+            target: self.target,
+            ..Self::at(value)
+        };
+    }
+
+    /// 推进一帧，返回是否还在动。`epsilon` 是视觉上可以忽略的残差。
+    pub fn tick(&mut self, token: Token, epsilon: f32, tick: Tick) -> bool {
+        let config = token.config();
+        if tick.plays {
+            self.state = config.step(self.state, self.target, tick.dt);
+        }
+        if !tick.plays || config.is_settled(self.state, self.target, epsilon) {
+            self.state = SpringState {
+                position: self.target,
+                velocity: 0.0,
+            };
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: Tick = Tick {
+        dt: 1.0 / 60.0,
+        plays: true,
+    };
+
+    fn run(spring: &mut Spring, token: Token) -> (usize, f32) {
+        let mut frames = 0;
+        let mut peak = f32::MIN;
+        while spring.tick(token, 0.002, FRAME) {
+            peak = peak.max(spring.value());
+            frames += 1;
+            assert!(frames < 600, "弹簧没有停下来");
+        }
+        (frames, peak)
+    }
+
+    #[test]
+    fn 到达终点后停止() {
+        let mut spring = Spring::at(0.0);
+        spring.set_target(1.0);
+        run(&mut spring, HOVER_IN);
+        assert_eq!(spring.value(), 1.0);
+        assert!(!spring.tick(HOVER_IN, 0.002, FRAME));
+    }
+
+    #[test]
+    fn 高频动作无回弹且够快() {
+        for token in [HOVER_IN, HOVER_OUT, PRESS, EXIT, INDICATOR] {
+            let mut spring = Spring::at(0.0);
+            spring.set_target(1.0);
+            let (frames, peak) = run(&mut spring, token);
+            assert!(peak <= 1.0 + 1e-4, "{token:?} 过冲到 {peak}");
+            assert!(frames <= 30, "{token:?} 用了 {frames} 帧");
+        }
+    }
+
+    #[test]
+    fn 出现只有轻微过冲() {
+        let mut spring = Spring::at(0.0);
+        spring.set_target(1.0);
+        let (_, peak) = run(&mut spring, ENTER);
+        assert!((1.001..1.03).contains(&peak), "峰值 {peak}");
+    }
+
+    #[test]
+    fn 中途反向不跳变() {
+        let mut spring = Spring::at(0.0);
+        spring.set_target(1.0);
+        for _ in 0..4 {
+            spring.tick(HOVER_IN, 0.002, FRAME);
+        }
+        let before = spring.value();
+        spring.set_target(0.0);
+        // 改目标本身不动位置；极短的一步之后仍沿原速度前进，而不是突然掉头
+        assert_eq!(spring.value(), before);
+        spring.tick(
+            HOVER_OUT,
+            0.002,
+            Tick {
+                dt: 0.001,
+                plays: true,
+            },
+        );
+        assert!(spring.value() > before);
+        run(&mut spring, HOVER_OUT);
+        assert_eq!(spring.value(), 0.0);
+    }
+
+    #[test]
+    fn 关闭动画时一步到位() {
+        let mut spring = Spring::at(0.0);
+        spring.set_target(1.0);
+        assert!(!spring.tick(
+            ENTER,
+            0.002,
+            Tick {
+                dt: 0.0,
+                plays: false
+            }
+        ));
+        assert_eq!(spring.value(), 1.0);
+    }
+
+    #[test]
+    fn 结果与帧率无关() {
+        let after = |hz: u32| {
+            let mut spring = Spring::at(0.0);
+            spring.set_target(1.0);
+            for _ in 0..hz / 10 {
+                spring.tick(
+                    ENTER,
+                    0.0,
+                    Tick {
+                        dt: 1.0 / hz as f32,
+                        plays: true,
+                    },
+                );
+            }
+            spring.value()
+        };
+        assert!((after(60) - after(240)).abs() < 1e-3);
+    }
+}

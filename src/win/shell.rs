@@ -1,0 +1,612 @@
+//! Shell 线程：枚举窗口、跟踪前台和全屏、提取图标、切换窗口、弹右键菜单。
+//!
+//! 全部由 WinEvent 驱动，没有轮询。耗时的 Shell/COM 调用都留在这个线程，不会卡住动画。
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context as _, Result};
+use flume::Sender;
+use gpui::RenderImage;
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow},
+        },
+        Storage::{
+            EnhancedStorage::PKEY_AppUserModel_ID, Packaging::Appx::GetApplicationUserModelId,
+        },
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx},
+            Threading::{
+                GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, PWSTR, w},
+};
+
+use super::{icons, monitor};
+use crate::config::Config;
+
+/// Shell 线程和窗口过程发给主循环的事件。
+#[derive(Debug)]
+pub enum Event {
+    /// 正在运行的应用有变化
+    Apps(Vec<App>),
+    /// 前台窗口变了
+    Foreground(isize),
+    /// 这些屏幕正被全屏程序占着（HMONITOR）
+    Fullscreen(Vec<isize>),
+    /// 鼠标离开了某个 dock
+    PointerLeft,
+    /// 屏幕或工作区变了，需要重新摆放
+    Relayout,
+    /// Windows 的“动画效果”开关变了
+    SystemAnimation,
+    /// 设置窗口里改了选项
+    Config(Config),
+    /// 这个版本的配置之后没有再变，可以落盘了
+    Settled(u32),
+    /// 打开设置窗口，放在这块屏幕上（HMONITOR）
+    OpenSettings(isize),
+    Quit,
+}
+
+impl App {
+    /// 尺寸最接近的图标。改图标大小时新尺寸还没取到，先拿现有的顶上。
+    pub fn icon(&self, px: u32) -> Option<&Arc<RenderImage>> {
+        let nearest = self.icons.iter().min_by_key(|(size, _)| size.abs_diff(px));
+        nearest.map(|(_, icon)| icon)
+    }
+}
+
+/// 一个正在运行的应用，同一应用的窗口归在一起。
+#[derive(Debug, Clone, PartialEq)]
+pub struct App {
+    pub id: String,
+    /// 按 Z 序，最近用过的在前
+    pub windows: Vec<isize>,
+    /// 各个像素尺寸的图标
+    pub icons: HashMap<u32, Arc<RenderImage>>,
+}
+
+const REFRESH: u32 = WM_APP + 1;
+const ACTIVATE: u32 = WM_APP + 2;
+const MINIMIZE: u32 = WM_APP + 3;
+const MENU: u32 = WM_APP + 4;
+
+/// 合并一串窗口事件的等待时间（毫秒）
+const DEBOUNCE: u32 = 60;
+
+thread_local! {
+    static TIMER: Cell<usize> = const { Cell::new(0) };
+    static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+}
+
+/// 给 Shell 线程发指令的句柄。
+#[derive(Clone)]
+pub struct Shell {
+    thread: u32,
+    icon_sizes: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Shell {
+    pub fn start(events: Sender<Event>) -> Result<Self> {
+        let icon_sizes = Arc::new(Mutex::new(Vec::new()));
+        let worker_sizes = icon_sizes.clone();
+        let (ready, thread) = flume::bounded(1);
+        std::thread::Builder::new()
+            .name("shell".into())
+            .spawn(move || run(events, worker_sizes, ready))?;
+        Ok(Self {
+            thread: thread.recv().context("Shell 线程启动失败")?,
+            icon_sizes,
+        })
+    }
+
+    /// 设定需要哪些像素尺寸的图标，并触发一次刷新。
+    pub fn set_icon_sizes(&self, sizes: Vec<u32>) {
+        *self.icon_sizes.lock().unwrap() = sizes;
+        self.post(REFRESH, 0);
+    }
+
+    pub fn activate(&self, window: isize) {
+        self.post(ACTIVATE, window);
+    }
+
+    pub fn minimize(&self, window: isize) {
+        self.post(MINIMIZE, window);
+    }
+
+    pub fn show_menu(&self) {
+        self.post(MENU, 0);
+    }
+
+    fn post(&self, message: u32, window: isize) {
+        // SAFETY: 只是投递消息，线程已退出时返回错误
+        let posted = unsafe { PostThreadMessageW(self.thread, message, WPARAM(0), LPARAM(window)) };
+        if let Err(error) = posted {
+            log::error!("Shell 线程没有响应：{error}");
+        }
+    }
+}
+
+struct Worker {
+    events: Sender<Event>,
+    icon_sizes: Arc<Mutex<Vec<u32>>>,
+    /// 图标缓存。取不到的也记下来，免得每次刷新都重试
+    icons: HashMap<(String, u32), Option<Arc<RenderImage>>>,
+    apps: Vec<App>,
+    fullscreen: Vec<isize>,
+    foreground: isize,
+    /// 只盯前台线程的位置变化，用来发现 F11 这类不换前台的全屏
+    location_hook: HWINEVENTHOOK,
+}
+
+fn run(events: Sender<Event>, icon_sizes: Arc<Mutex<Vec<u32>>>, ready: Sender<u32>) {
+    // SAFETY: 本线程自己的 COM 初始化、钩子和消息循环，均持续到进程退出
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // 先让系统建好消息队列，别的线程才能投递
+        let mut message = MSG::default();
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        let _ = ready.send(GetCurrentThreadId());
+
+        WORKER.set(Some(Worker {
+            events,
+            icon_sizes,
+            icons: HashMap::new(),
+            apps: Vec::new(),
+            fullscreen: Vec::new(),
+            foreground: 0,
+            location_hook: HWINEVENTHOOK::default(),
+        }));
+        for (first, last) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ] {
+            if hook(first, last, 0, 0).is_invalid() {
+                log::error!("安装 WinEvent 钩子 {first:#x} 失败");
+            }
+        }
+        with_worker(Worker::foreground_changed);
+
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let window = HWND(message.lParam.0 as *mut _);
+            match message.message {
+                WM_TIMER if message.wParam.0 == TIMER.get() => {
+                    let _ = KillTimer(None, TIMER.take());
+                    with_worker(Worker::refresh);
+                }
+                REFRESH if message.hwnd.is_invalid() => with_worker(Worker::refresh),
+                ACTIVATE if message.hwnd.is_invalid() => activate(window),
+                MINIMIZE if message.hwnd.is_invalid() => {
+                    let _ = ShowWindowAsync(window, SW_MINIMIZE);
+                }
+                MENU if message.hwnd.is_invalid() => match show_menu() {
+                    Ok(MENU_SETTINGS) => with_worker(|worker| {
+                        let mut cursor = Default::default();
+                        let _ = GetCursorPos(&mut cursor);
+                        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+                        worker.send(Event::OpenSettings(monitor.0 as isize));
+                    }),
+                    Ok(MENU_QUIT) => with_worker(|worker| worker.send(Event::Quit)),
+                    Ok(_) => {}
+                    Err(error) => log::error!("弹出菜单失败：{error}"),
+                },
+                _ => {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+}
+
+fn with_worker(f: impl FnOnce(&mut Worker)) {
+    WORKER.with(|worker| match worker.try_borrow_mut() {
+        Ok(mut worker) => {
+            if let Some(worker) = worker.as_mut() {
+                f(worker);
+            }
+        }
+        // 刷新中的 COM 调用会派发消息，钩子回调可能在这时重入。稍后再刷新一次补上
+        Err(_) => schedule_refresh(),
+    });
+}
+
+fn schedule_refresh() {
+    // SAFETY: 不带窗口的线程定时器；传入旧编号表示重新计时
+    TIMER.set(unsafe { SetTimer(None, TIMER.get(), DEBOUNCE, None) });
+}
+
+fn hook(first: u32, last: u32, process: u32, thread: u32) -> HWINEVENTHOOK {
+    // SAFETY: 进程外钩子，回调由本线程的消息循环派发
+    unsafe {
+        SetWinEventHook(
+            first,
+            last,
+            None,
+            Some(on_event),
+            process,
+            thread,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    }
+}
+
+extern "system" fn on_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if object != OBJID_WINDOW.0 || child != 0 || window.is_invalid() {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        with_worker(Worker::foreground_changed);
+    }
+    // SAFETY: 只读查询；子窗口的显隐与我们无关。已销毁的窗口查不到父级，放过去由刷新判断
+    let is_child = unsafe { GetAncestor(window, GA_PARENT) != GetDesktopWindow() }
+        && event != EVENT_OBJECT_DESTROY;
+    if is_child {
+        return;
+    }
+    schedule_refresh();
+}
+
+impl Worker {
+    fn send(&self, event: Event) {
+        // 主循环退出后没人收，忽略
+        let _ = self.events.send(event);
+    }
+
+    fn foreground_changed(&mut self) {
+        // SAFETY: 只读查询；location_hook 是本线程装的
+        unsafe {
+            let window = GetForegroundWindow();
+            let window = GetAncestor(window, GA_ROOTOWNER);
+            if window.0 as isize == self.foreground || is_own_popup(window) {
+                return;
+            }
+            self.foreground = window.0 as isize;
+            if !self.location_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.location_hook);
+                self.location_hook = HWINEVENTHOOK::default();
+            }
+            let mut process = 0;
+            let thread = GetWindowThreadProcessId(window, Some(&mut process));
+            if thread != 0 && process != GetCurrentProcessId() {
+                self.location_hook = hook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    process,
+                    thread,
+                );
+            }
+        }
+        self.send(Event::Foreground(self.foreground));
+    }
+
+    fn refresh(&mut self) {
+        self.foreground_changed();
+        let windows = app_windows();
+
+        let fullscreen = fullscreen_monitors(&windows);
+        if fullscreen != self.fullscreen {
+            self.fullscreen.clone_from(&fullscreen);
+            self.send(Event::Fullscreen(fullscreen));
+        }
+
+        let sizes = self.icon_sizes.lock().unwrap().clone();
+        if sizes.is_empty() {
+            return;
+        }
+        self.icons.retain(|(_, px), _| sizes.contains(px));
+        let mut apps: Vec<App> = Vec::new();
+        for window in windows {
+            let Some(identity) = identify(window) else {
+                continue;
+            };
+            let window = window.0 as isize;
+            if let Some(app) = apps.iter_mut().find(|app| app.id == identity.id) {
+                app.windows.push(window);
+                continue;
+            }
+            let icons = sizes
+                .iter()
+                .filter_map(|&px| {
+                    let icon = self
+                        .icons
+                        .entry((identity.id.clone(), px))
+                        .or_insert_with(|| icons::load(&identity.sources, px));
+                    Some((px, icon.clone()?))
+                })
+                .collect();
+            apps.push(App {
+                id: identity.id,
+                windows: vec![window],
+                icons,
+            });
+        }
+        // 顺序固定为先来后到：已有的保持原位，新来的排在后面
+        let position = |app: &App| self.apps.iter().position(|old| old.id == app.id);
+        apps.sort_by_key(|app| position(app).unwrap_or(usize::MAX));
+        if apps != self.apps {
+            self.apps.clone_from(&apps);
+            self.send(Event::Apps(apps));
+        }
+    }
+}
+
+/// 右键菜单的临时所有者：它到前台只是一瞬间，不算前台变化。设置窗口是正常窗口，要算。
+fn is_own_popup(window: HWND) -> bool {
+    let mut process = 0;
+    // SAFETY: 只读查询
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut process));
+        process == GetCurrentProcessId()
+            && WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32)
+                .contains(WS_EX_TOOLWINDOW)
+    }
+}
+
+struct Identity {
+    id: String,
+    /// 取图标时依次尝试的 Shell 解析名
+    sources: Vec<String>,
+}
+
+/// 窗口属于哪个应用：先看窗口自己声明的 AUMID，再看进程的，最后用 exe 路径。
+fn identify(window: HWND) -> Option<Identity> {
+    let mut process = 0;
+    // SAFETY: 只读查询，句柄用完即关
+    let (process_id, path) = unsafe {
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let path = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()
+        .map(|()| String::from_utf16_lossy(&buffer[..length as usize]));
+        let mut length = buffer.len() as u32;
+        let id = GetApplicationUserModelId(handle, &mut length, Some(PWSTR(buffer.as_mut_ptr())))
+            .is_ok()
+            .then(|| String::from_utf16_lossy(&buffer[..length.saturating_sub(1) as usize]));
+        let _ = CloseHandle(handle);
+        (id, path)
+    };
+    let app_id = window_app_id(window)
+        .or(process_id)
+        .filter(|id| !id.is_empty());
+
+    let mut sources = Vec::new();
+    sources.extend(app_id.as_ref().map(|id| format!("shell:AppsFolder\\{id}")));
+    sources.extend(path.clone());
+    Some(Identity {
+        id: app_id.or(path)?.to_lowercase(),
+        sources,
+    })
+}
+
+fn window_app_id(window: HWND) -> Option<String> {
+    // SAFETY: 标准的 COM 调用，本线程已初始化 COM
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(window).ok()?;
+        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        (!value.is_empty()).then(|| value.to_string())
+    }
+}
+
+/// 会出现在任务栏上的窗口，按 Z 序从上到下。
+fn app_windows() -> Vec<HWND> {
+    extern "system" fn collect(window: HWND, param: LPARAM) -> BOOL {
+        // SAFETY: param 是下面传入的 &mut Vec，EnumWindows 返回前一直有效
+        let windows = unsafe { &mut *(param.0 as *mut Vec<HWND>) };
+        if is_app_window(window) {
+            windows.push(window);
+        }
+        BOOL(1)
+    }
+
+    let mut windows = Vec::new();
+    // SAFETY: 回调同步执行
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut windows as isize)) };
+    windows
+}
+
+fn is_app_window(window: HWND) -> bool {
+    // SAFETY: 全是只读查询
+    unsafe {
+        if !IsWindowVisible(window).as_bool() || GetWindowTextLengthW(window) == 0 {
+            return false;
+        }
+        let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
+        let owned = GetWindow(window, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+        if style.contains(WS_EX_TOOLWINDOW)
+            || (!style.contains(WS_EX_APPWINDOW) && (owned || style.contains(WS_EX_NOACTIVATE)))
+        {
+            return false;
+        }
+        // 挂起的 UWP 和其他虚拟桌面上的窗口都处于 cloaked 状态
+        let mut cloaked = 0u32;
+        let queried = DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        );
+        if queried.is_ok() && cloaked != 0 {
+            return false;
+        }
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        process != GetCurrentProcessId() && class_name(window) != "Progman"
+    }
+}
+
+fn class_name(window: HWND) -> String {
+    let mut buffer = [0u16; 64];
+    // SAFETY: 缓冲区长度由切片带过去
+    let length = unsafe { GetClassNameW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+}
+
+/// 每块屏幕上最靠前的应用窗口如果是全屏的，这块屏幕就算被占用。
+///
+/// 不只看前台窗口：在副屏干活时，主屏上的无边框游戏仍然是全屏。
+fn fullscreen_monitors(windows: &[HWND]) -> Vec<isize> {
+    let mut seen = Vec::new();
+    let mut covered = Vec::new();
+    for &window in windows {
+        // SAFETY: 全是只读查询
+        let (monitor, rect, framed) = unsafe {
+            if IsIconic(window).as_bool() {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(window, &mut rect).is_err() {
+                continue;
+            }
+            let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
+            (
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                rect,
+                style.contains(WS_CAPTION),
+            )
+        };
+        if seen.contains(&monitor) {
+            continue;
+        }
+        seen.push(monitor);
+        if let Some(info) = monitor::describe(monitor)
+            && covers(rect, info.bounds, framed)
+        {
+            covered.push(info.handle);
+        }
+    }
+    covered.sort_unstable();
+    covered
+}
+
+/// 带标题栏的最大化窗口在任务栏自动隐藏时也会盖满屏幕，但那不是全屏。
+fn covers(window: RECT, monitor: RECT, framed: bool) -> bool {
+    !framed
+        && window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+fn activate(window: HWND) {
+    // SAFETY: 对别的进程的窗口只用异步版本，对方卡死也不会拖住我们
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        let accepted = SetForegroundWindow(window).as_bool();
+        log::debug!(
+            "切到 {:?}：接受={accepted}，现在的前台 {:?}",
+            window.0,
+            GetForegroundWindow().0
+        );
+        if !accepted {
+            log::warn!("系统拒绝把窗口 {:?} 切到前台", window.0);
+        }
+    }
+}
+
+const MENU_SETTINGS: i32 = 1;
+const MENU_QUIT: i32 = 2;
+
+/// 在光标处弹出菜单，返回选中的编号，没选返回 0。
+fn show_menu() -> windows::core::Result<i32> {
+    // SAFETY: 临时窗口和菜单都在本函数内创建并销毁
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("设置…"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("退出 mini-dock"))?;
+        // 菜单要有一个前台的所有者，否则点别处不会关闭
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let previous = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        let mut cursor = Default::default();
+        let _ = GetCursorPos(&mut cursor);
+        let choice = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN).0,
+            cursor.x,
+            cursor.y,
+            owner,
+            None,
+        );
+        // 没点到别的窗口就把前台还回去
+        if GetForegroundWindow() == owner {
+            let _ = SetForegroundWindow(previous);
+        }
+        let _ = DestroyWindow(owner);
+        let _ = DestroyMenu(menu);
+        Ok(choice.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn 全屏判定() {
+        let screen = rect(-2560, -240, 0, 1360);
+        assert!(covers(screen, screen, false));
+        // 任务栏自动隐藏时的普通最大化窗口：比屏幕还大一圈，但带标题栏
+        let maximized = rect(-2568, -248, 8, 1368);
+        assert!(!covers(maximized, screen, true));
+        assert!(!covers(rect(-2560, -240, 0, 1300), screen, false));
+    }
+}
