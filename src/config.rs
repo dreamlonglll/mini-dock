@@ -78,6 +78,7 @@ pub enum Monitors {
 #[serde(rename_all = "lowercase")]
 pub enum Backdrop {
     #[default]
+    Liquid,
     Acrylic,
     Solid,
 }
@@ -98,7 +99,7 @@ impl Default for Dock {
             icon_size: 40.0,
             gap: 8.0,
             monitors: Monitors::All,
-            backdrop: Backdrop::Acrylic,
+            backdrop: Backdrop::Liquid,
         }
     }
 }

@@ -297,7 +297,8 @@ impl DockView {
                     indicator: Indicator {
                         center: point(px(slot.center()), px(metrics.indicator_y(height) + sunk)),
                         width: 5.0 + 11.0 * active,
-                        color: ink.opacity(0.4 + 0.5 * active),
+                        color: ink.opacity(0.45 + 0.45 * active),
+                        halo: if dark { gpui::black() } else { white() }.opacity(0.35),
                     },
                 }
             })
@@ -405,6 +406,8 @@ struct Indicator {
     center: gpui::Point<Pixels>,
     width: f32,
     color: Hsla,
+    /// 反色的描边：玻璃很透，背后和指示条一样深浅时靠它看清
+    halo: Hsla,
 }
 
 impl Sprite {
@@ -439,11 +442,13 @@ impl Sprite {
             center,
             width,
             color,
+            halo,
         } = self.indicator;
         let bar = Bounds::new(
             point(center.x - px(width * 0.5), center.y - px(height * 0.5)),
             size(px(width), px(height)),
         );
+        fill(bar.dilate(px(1.0)), height * 0.5 + 1.0, halo, window);
         fill(bar, height * 0.5, color, window);
     }
 }

@@ -14,10 +14,7 @@ use gpui::RenderImage;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM},
-        Graphics::{
-            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-            Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow},
-        },
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow},
         Storage::{
             EnhancedStorage::PKEY_AppUserModel_ID, Packaging::Appx::GetApplicationUserModelId,
         },
@@ -37,7 +34,7 @@ use windows::{
     core::{BOOL, PWSTR, w},
 };
 
-use super::{icons, monitor};
+use super::{icons, live, monitor};
 use crate::config::Config;
 
 /// Shell 线程和窗口过程发给主循环的事件。
@@ -86,12 +83,15 @@ const REFRESH: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
 const MINIMIZE: u32 = WM_APP + 3;
 const MENU: u32 = WM_APP + 4;
+const BACKDROP: u32 = WM_APP + 5;
 
 /// 合并一串窗口事件的等待时间（毫秒）
 const DEBOUNCE: u32 = 60;
 
 thread_local! {
     static TIMER: Cell<usize> = const { Cell::new(0) };
+    /// 已经排了一次 `BACKDROP`，还没处理到
+    static BACKDROP_QUEUED: Cell<bool> = const { Cell::new(false) };
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
 }
 
@@ -183,7 +183,7 @@ fn run(events: Sender<Event>, icon_sizes: Arc<Mutex<Vec<u32>>>, ready: Sender<u3
                 log::error!("安装 WinEvent 钩子 {first:#x} 失败");
             }
         }
-        with_worker(Worker::foreground_changed);
+        with_worker(|worker| worker.foreground_changed(HWND::default()));
 
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let window = HWND(message.lParam.0 as *mut _);
@@ -193,6 +193,10 @@ fn run(events: Sender<Event>, icon_sizes: Arc<Mutex<Vec<u32>>>, ready: Sender<u3
                     with_worker(Worker::refresh);
                 }
                 REFRESH if message.hwnd.is_invalid() => with_worker(Worker::refresh),
+                BACKDROP if message.hwnd.is_invalid() => {
+                    BACKDROP_QUEUED.set(false);
+                    live::refresh();
+                }
                 ACTIVATE if message.hwnd.is_invalid() => activate(window),
                 MINIMIZE if message.hwnd.is_invalid() => {
                     let _ = ShowWindowAsync(window, SW_MINIMIZE);
@@ -234,6 +238,17 @@ fn schedule_refresh() {
     TIMER.set(unsafe { SetTimer(None, TIMER.get(), DEBOUNCE, None) });
 }
 
+/// 尽快让玻璃跟上窗口的变化，不等 `DEBOUNCE`：拖动窗口时事件一直来，会等到松手。
+/// 排在已经到达的事件后面，所以一串移动只处理最后的位置。
+fn schedule_backdrop() {
+    if !BACKDROP_QUEUED.replace(true) {
+        // SAFETY: 只是给本线程投递消息
+        let posted =
+            unsafe { PostThreadMessageW(GetCurrentThreadId(), BACKDROP, WPARAM(0), LPARAM(0)) };
+        BACKDROP_QUEUED.set(posted.is_ok());
+    }
+}
+
 fn hook(first: u32, last: u32, process: u32, thread: u32) -> HWINEVENTHOOK {
     // SAFETY: 进程外钩子，回调由本线程的消息循环派发
     unsafe {
@@ -262,7 +277,7 @@ extern "system" fn on_event(
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
-        with_worker(Worker::foreground_changed);
+        with_worker(|worker| worker.foreground_changed(window));
     }
     // SAFETY: 只读查询；子窗口的显隐与我们无关。已销毁的窗口查不到父级，放过去由刷新判断
     let is_child = unsafe { GetAncestor(window, GA_PARENT) != GetDesktopWindow() }
@@ -270,6 +285,7 @@ extern "system" fn on_event(
     if is_child {
         return;
     }
+    schedule_backdrop();
     schedule_refresh();
 }
 
@@ -279,10 +295,20 @@ impl Worker {
         let _ = self.events.send(event);
     }
 
-    fn foreground_changed(&mut self) {
+    /// `reported` 是事件里说的新前台，没有就传空。切换途中系统会有一瞬间没有前台窗口，这时以它为准；
+    /// 两边都没有就维持原样。
+    fn foreground_changed(&mut self, reported: HWND) {
         // SAFETY: 只读查询；location_hook 是本线程装的
         unsafe {
-            let window = GetForegroundWindow();
+            let current = GetForegroundWindow();
+            let window = if current.is_invalid() {
+                reported
+            } else {
+                current
+            };
+            if window.is_invalid() {
+                return;
+            }
             let window = GetAncestor(window, GA_ROOTOWNER);
             if window.0 as isize == self.foreground || is_own_popup(window) {
                 return;
@@ -307,7 +333,9 @@ impl Worker {
     }
 
     fn refresh(&mut self) {
-        self.foreground_changed();
+        self.foreground_changed(HWND::default());
+        // 窗口刚出现时位置可能还没定，安静下来再取一次
+        live::refresh();
         let windows = app_windows();
 
         let fullscreen = fullscreen_monitors(&windows);
@@ -451,15 +479,7 @@ fn is_app_window(window: HWND) -> bool {
         {
             return false;
         }
-        // 挂起的 UWP 和其他虚拟桌面上的窗口都处于 cloaked 状态
-        let mut cloaked = 0u32;
-        let queried = DwmGetWindowAttribute(
-            window,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        );
-        if queried.is_ok() && cloaked != 0 {
+        if super::is_cloaked(window) {
             return false;
         }
         let mut process = 0;

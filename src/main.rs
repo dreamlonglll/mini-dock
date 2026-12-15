@@ -26,7 +26,7 @@ use settings::SettingsView;
 use win::{
     monitor::{self, Monitor},
     shell::{self, Event, Shell},
-    surface::{self, Layers, LayersHandle},
+    surface::{self, Frame, Layers, LayersHandle},
 };
 
 fn main() -> Result<()> {
@@ -165,7 +165,7 @@ impl Docks {
             self.rebuild(cx);
         } else {
             for (monitor, layers) in self.layers(cx) {
-                layers.set_frame(surface_frame(&monitor, &self.config));
+                layers.set_frame(window_frame(&monitor, &self.config));
             }
             self.refresh_docks(cx);
         }
@@ -340,7 +340,7 @@ impl Docks {
         let hwnd = cx.update(|cx| window.update(cx, |_, window, _| surface::hwnd(window)))?;
         let layers = Layers::new(
             hwnd.context("取不到窗口句柄")?,
-            surface_frame(&monitor, &self.config),
+            window_frame(&monitor, &self.config),
             monitor.scale,
             self.events.clone(),
         )?;
@@ -366,14 +366,15 @@ impl Docks {
     }
 }
 
-/// 图标层窗口的位置：横贯工作区，底边离工作区底部 `gap`。
-fn surface_frame(monitor: &Monitor, config: &Config) -> RECT {
+/// 图标层横贯工作区，底边离工作区底部 `gap`；玻璃窗口由它推算。
+fn window_frame(monitor: &Monitor, config: &Config) -> Frame {
     let metrics = dock::metrics(config);
     let bottom = monitor.work.bottom - (config.dock.gap * monitor.scale).round() as i32;
-    RECT {
+    let icons = RECT {
         left: monitor.work.left,
         right: monitor.work.right,
         top: bottom - (metrics.surface_height() * monitor.scale).round() as i32,
         bottom,
-    }
+    };
+    Frame::new(icons, monitor.work, monitor.scale)
 }

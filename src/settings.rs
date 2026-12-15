@@ -29,7 +29,11 @@ const MODES: [(AnimationMode, &str); 3] = [
     (AnimationMode::System, "跟随系统"),
     (AnimationMode::Off, "关闭"),
 ];
-const BACKDROPS: [(Backdrop, &str); 2] = [(Backdrop::Acrylic, "毛玻璃"), (Backdrop::Solid, "纯色")];
+const BACKDROPS: [(Backdrop, &str); 3] = [
+    (Backdrop::Liquid, "液态玻璃"),
+    (Backdrop::Acrylic, "毛玻璃"),
+    (Backdrop::Solid, "纯色"),
+];
 const MONITORS: [(Monitors, &str); 2] =
     [(Monitors::All, "所有屏幕"), (Monitors::Primary, "仅主屏")];
 
@@ -309,7 +313,7 @@ impl Render for SettingsView {
                     ))
                     .child(row(
                         "背景",
-                        "毛玻璃显示不正常时可换纯色",
+                        "玻璃显示不正常时可换纯色",
                         Self::choice(
                             "backdrop",
                             BACKDROPS,

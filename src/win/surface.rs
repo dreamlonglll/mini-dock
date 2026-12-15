@@ -1,18 +1,19 @@
-//! 一块屏幕上的两层窗口：
+//! 一块屏幕上的三层窗口，从上往下：
 //!
 //! - 图标层：gpui 窗口，透明、横贯整个工作区、尺寸固定，鼠标永远穿透（`WS_EX_TRANSPARENT`）。
-//! - 底板：原生小窗口，只有 dock 本体那么大，负责毛玻璃、圆角，并接收所有鼠标消息再转给图标层。
+//! - 底板：看不见的原生小窗口，只有 dock 本体那么大，接收所有鼠标消息再转给图标层。
+//! - 玻璃：也是尺寸固定、鼠标穿透，见 [`super::glass`]。它要在本体外面画投影，所以不能和底板合并。
 //!
 //! 不能靠临时去掉 `WS_EX_TRANSPARENT` 让图标层自己接鼠标：实测真实鼠标只在图标中间接得住，在透明处
-//! 会落回底板，悬停状态反复进出（`WindowFromPoint` 看不出来）。两层都不会被激活。
+//! 会落回底板，悬停状态反复进出（`WindowFromPoint` 看不出来）。三层都不会被激活。
 //!
 //! 本模块的 `SetWindowPos`/`SetWindowLongPtrW` 会同步触发窗口过程。图标层的窗口过程属于 gpui，
 //! 在 gpui 的 update 里调用会重入 panic；只有 [`Layers::place_plate`] 例外，它只动底板。
 
 use std::{
     cell::Cell,
-    ffi::c_void,
     rc::{Rc, Weak},
+    sync::OnceLock,
 };
 
 use flume::Sender;
@@ -22,34 +23,59 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_HOSTBACKDROPBRUSH,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE,
-                DwmSetWindowAttribute,
+                DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
             },
             Gdi::MapWindowPoints,
         },
-        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, PCWSTR, s, w},
+    core::{PCWSTR, w},
 };
 
-use super::{glass::Glass, shell::Event};
+use super::{
+    glass::{self, Glass},
+    live, set_composition_attribute,
+    shell::Event,
+};
 use crate::config::Backdrop;
 
 const PLATE_CLASS: PCWSTR = w!("MiniDockPlate");
 /// `WM_MOUSELEAVE`，windows crate 把它放在 Controls 里且类型不同，这里直接写值
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+/// 两个固定尺寸的窗口在屏幕上的位置。
+#[derive(Clone, Copy, PartialEq)]
+pub struct Frame {
+    icons: RECT,
+    glass: RECT,
+}
+
+impl Frame {
+    /// 玻璃窗口比图标层大一圈，放得下投影，但不伸出工作区底边，免得盖到系统任务栏上。
+    pub fn new(icons: RECT, work: RECT, scale: f32) -> Self {
+        let spread = (glass::SPREAD * scale).ceil() as i32;
+        Self {
+            icons,
+            glass: RECT {
+                top: icons.top - spread,
+                bottom: (icons.bottom + spread).min(work.bottom),
+                ..icons
+            },
+        }
+    }
+}
+
 struct Shared {
     surface: HWND,
     plate: Cell<HWND>,
-    /// 图标层窗口在屏幕上的位置
-    frame: Cell<RECT>,
+    glass: HWND,
+    frame: Cell<Frame>,
     plate_rect: Cell<RECT>,
     /// 鼠标在底板上，或在底板上按下后还没松开
     hovered: Cell<bool>,
@@ -59,7 +85,7 @@ struct Shared {
     events: Sender<Event>,
 }
 
-/// 一块屏幕上的两层窗口。丢弃时销毁底板；图标层由 gpui 销毁。
+/// 一块屏幕上的三层窗口。丢弃时销毁底板和玻璃；图标层由 gpui 销毁。
 pub struct Layers {
     glass: Glass,
     shared: Rc<Shared>,
@@ -77,13 +103,15 @@ impl Layers {
     /// 接管一个刚创建、尚未显示的 gpui 窗口。不能在 gpui 的 update 里调用。
     pub fn new(
         surface: HWND,
-        frame: RECT,
+        frame: Frame,
         scale: f32,
         events: Sender<Event>,
     ) -> windows::core::Result<Self> {
+        let glass = Glass::new(scale)?;
         let shared = Rc::new(Shared {
             surface,
             plate: Cell::default(),
+            glass: glass.window(),
             frame: Cell::new(frame),
             plate_rect: Cell::default(),
             hovered: Cell::new(false),
@@ -93,10 +121,7 @@ impl Layers {
         });
         let plate = create_plate(&shared)?;
         shared.plate.set(plate);
-        let layers = Self {
-            glass: Glass::new(plate, scale)?,
-            shared,
-        };
+        let layers = Self { glass, shared };
         layers.adopt_surface()?;
         Ok(layers)
     }
@@ -115,6 +140,7 @@ impl Layers {
             set_attribute(surface, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
             set_attribute(surface, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
             clear_accent(surface);
+            live::exclude(surface);
             // 归底板所有，系统会一直让它待在底板之上；但改所有者不会重排现有顺序，先摆好一次
             SetWindowLongPtrW(surface, GWLP_HWNDPARENT, plate.0 as isize);
             SetWindowPos(
@@ -133,17 +159,17 @@ impl Layers {
                 return Err(windows::core::Error::from_thread());
             }
         }
-        self.shared.move_surface();
+        self.shared.move_windows();
         Ok(())
     }
 
-    /// 设置底板的材质和明暗，没变化时什么都不做。只动底板，可以在 gpui 渲染时调用。
+    /// 设置玻璃的材质和明暗，没变化时什么都不做。不动图标层，可以在 gpui 渲染时调用。
     pub fn set_theme(&self, backdrop: Backdrop, dark: bool) {
         if self.shared.theme.replace(Some((backdrop, dark))) == Some((backdrop, dark)) {
             return;
         }
         if let Err(error) = self.glass.set_theme(backdrop, dark) {
-            log::error!("设置底板材质失败：{error}");
+            log::error!("设置玻璃材质失败：{error}");
         }
     }
 
@@ -158,11 +184,14 @@ impl Layers {
         self.shared.hovered.get()
     }
 
-    /// 让底板贴合图标：参数是图标层窗口内的逻辑坐标。
+    /// 让底板和玻璃贴合图标：参数是图标层窗口内的逻辑坐标。
     ///
-    /// 只动底板，可以在 gpui 渲染时调用。
+    /// 不动图标层，可以在 gpui 渲染时调用。
     pub fn place_plate(&self, left: f32, right: f32, height: f32, radius: f32, scale: f32) {
-        let frame = self.shared.frame.get();
+        let Frame {
+            icons: frame,
+            glass,
+        } = self.shared.frame.get();
         let rect = RECT {
             left: frame.left + (left * scale).round() as i32,
             right: frame.left + (right * scale).round() as i32,
@@ -171,8 +200,8 @@ impl Layers {
         };
         let radius = (radius * scale).round() as i32;
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        if let Err(error) = self.glass.resize(width, height, radius) {
-            log::error!("调整底板大小失败：{error}");
+        if let Err(error) = self.glass.place(glass, rect, radius) {
+            log::error!("摆放玻璃失败：{error}");
         }
         if self.shared.plate_rect.replace(rect) == rect {
             return;
@@ -206,7 +235,7 @@ fn create_plate(shared: &Rc<Shared>) -> windows::core::Result<HWND> {
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         });
-        // 内容全部由 Glass 合成，窗口自己没有位图
+        // 没有位图也没有内容，所以看不见，但鼠标照样落在它上面。归玻璃所有，系统会让它待在玻璃之上
         let plate = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             PLATE_CLASS,
@@ -216,12 +245,11 @@ fn create_plate(shared: &Rc<Shared>) -> windows::core::Result<HWND> {
             0,
             0,
             0,
-            None,
+            Some(shared.glass),
             None,
             Some(instance),
             Some(Rc::as_ptr(shared).cast()),
         )?;
-        set_attribute(plate, DWMWA_USE_HOSTBACKDROPBRUSH, 1i32);
         set_attribute(plate, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
         set_attribute(plate, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
         Ok(plate)
@@ -232,12 +260,12 @@ fn create_plate(shared: &Rc<Shared>) -> windows::core::Result<HWND> {
 pub struct LayersHandle(Weak<Shared>);
 
 impl LayersHandle {
-    /// 改图标层的位置和高度，底板会在下一次渲染时跟上。不能在 gpui 的 update 里调用。
-    pub fn set_frame(&self, frame: RECT) {
+    /// 改图标层和玻璃窗口的位置，底板会在下一次渲染时跟上。不能在 gpui 的 update 里调用。
+    pub fn set_frame(&self, frame: Frame) {
         if let Some(shared) = self.0.upgrade()
             && shared.frame.replace(frame) != frame
         {
-            shared.move_surface();
+            shared.move_windows();
         }
     }
 
@@ -253,10 +281,9 @@ impl LayersHandle {
             shared.left();
         }
         let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        // SAFETY: 两个窗口都属于本线程
-        unsafe {
-            let _ = ShowWindow(shared.plate.get(), command);
-            let _ = ShowWindow(shared.surface, command);
+        for window in [shared.glass, shared.plate.get(), shared.surface] {
+            // SAFETY: 三个窗口都属于本线程
+            let _ = unsafe { ShowWindow(window, command) };
         }
     }
 }
@@ -276,14 +303,18 @@ impl Drop for Layers {
 }
 
 impl Shared {
-    fn move_surface(&self) {
-        let frame = self.frame.get();
-        // 跨屏时第一次移动会引发 WM_DPICHANGED，gpui 随即按建议矩形改尺寸，所以要再摆一次
-        for _ in 0..2 {
-            // SAFETY: surface 是本线程的窗口
+    fn move_windows(&self) {
+        let Frame { icons, glass } = self.frame.get();
+        // 跨屏时第一次移动会引发 WM_DPICHANGED，gpui 随即按建议矩形改尺寸，所以图标层要再摆一次
+        for (window, frame) in [
+            (self.glass, glass),
+            (self.surface, icons),
+            (self.surface, icons),
+        ] {
+            // SAFETY: 两个窗口都属于本线程
             let moved = unsafe {
                 SetWindowPos(
-                    self.surface,
+                    window,
                     None,
                     frame.left,
                     frame.top,
@@ -293,7 +324,7 @@ impl Shared {
                 )
             };
             if let Err(error) = moved {
-                log::error!("摆放图标层失败：{error}");
+                log::error!("摆放窗口失败：{error}");
             }
         }
     }
@@ -342,6 +373,13 @@ fn track_leave(hwnd: HWND) {
     }
 }
 
+/// Explorer 重启后广播给所有窗口的消息。
+fn explorer_restarted() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: 参数是常量字符串
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
 extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: WM_NCCREATE 的 lparam 是 CREATESTRUCTW，其中带着 Shared 的指针；
     // Layers 销毁底板之后才释放 Shared
@@ -364,6 +402,11 @@ extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
             // 按下后由图标层捕获鼠标，底板会因此收到离开；这时不算离开，等松开再重新判断
             WM_MOUSELEAVE if GetCapture() != shared.surface => shared.left(),
             WM_DISPLAYCHANGE => _ = shared.events.send(Event::Relayout),
+            _ if message == explorer_restarted() => {
+                // 壁纸是 Explorer 画的，要重新取
+                shared.theme.set(None);
+                let _ = shared.events.send(Event::Redraw);
+            }
             WM_SETTINGCHANGE => {
                 let event = match SYSTEM_PARAMETERS_INFO_ACTION(wparam.0 as u32) {
                     SPI_SETCLIENTAREAANIMATION => Event::SystemAnimation,
@@ -427,51 +470,10 @@ fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
 
 /// gpui 的 `Transparent` 背景会附带一层旧式 accent 渐变，在 Win11 上显示成一片染色的玻璃
 /// （zed-industries/gpui#172）。图标层的透明靠交换链自己的 alpha，不需要它。
-///
-/// `SetWindowCompositionAttribute` 没有公开的头文件，只能按名字取；取不到就维持原样。
 fn clear_accent(hwnd: HWND) {
-    #[repr(C)]
-    struct AccentPolicy {
-        state: u32,
-        flags: u32,
-        color: u32,
-        animation: u32,
-    }
-    #[repr(C)]
-    struct AttributeData {
-        attribute: u32,
-        data: *mut c_void,
-        size: usize,
-    }
     const WCA_ACCENT_POLICY: u32 = 19;
-    const ACCENT_DISABLED: u32 = 0;
-    type SetAttribute = unsafe extern "system" fn(HWND, *mut AttributeData) -> BOOL;
-
-    let mut policy = AccentPolicy {
-        state: ACCENT_DISABLED,
-        flags: 0,
-        color: 0,
-        animation: 0,
-    };
-    let mut data = AttributeData {
-        attribute: WCA_ACCENT_POLICY,
-        data: (&raw mut policy).cast(),
-        size: size_of::<AccentPolicy>(),
-    };
-    // SAFETY: user32 早已加载；函数签名与 gpui_windows 里的用法一致
-    unsafe {
-        let Some(set) = GetModuleHandleW(w!("user32.dll"))
-            .ok()
-            .and_then(|user32| GetProcAddress(user32, s!("SetWindowCompositionAttribute")))
-        else {
-            log::warn!("系统没有 SetWindowCompositionAttribute，图标层可能带底色");
-            return;
-        };
-        let set: SetAttribute = std::mem::transmute(set);
-        if !set(hwnd, &mut data).as_bool() {
-            log::warn!("清除图标层底色失败");
-        }
-    }
+    // 依次是状态、标志、颜色、动画；状态 0 是关闭
+    set_composition_attribute(hwnd, WCA_ACCENT_POLICY, [0u32; 4]);
 }
 
 fn point(lparam: LPARAM) -> POINT {

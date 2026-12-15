@@ -2,19 +2,26 @@
 
 mod glass;
 pub mod icons;
+mod live;
 pub mod monitor;
 pub mod shell;
 pub mod surface;
 
+use std::ffi::c_void;
+
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
-        System::Threading::CreateMutexW,
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Threading::CreateMutexW,
+        },
         UI::WindowsAndMessaging::{
             SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
         },
     },
-    core::{BOOL, w},
+    core::{BOOL, s, w},
 };
 
 /// Windows“设置 > 辅助功能 > 视觉效果 > 动画效果”的当前值。读不到按开启处理。
@@ -39,4 +46,49 @@ pub fn single_instance() -> windows::core::Result<Option<HANDLE>> {
         let mutex = CreateMutexW(None, false, w!("Local\\mini-dock"))?;
         Ok((GetLastError() != ERROR_ALREADY_EXISTS).then_some(mutex))
     }
+}
+
+/// 设置一项没有公开头文件的窗口合成属性。函数只能按名字取；系统不支持就维持原样。
+fn set_composition_attribute<T>(hwnd: HWND, attribute: u32, mut value: T) {
+    #[repr(C)]
+    struct Data {
+        attribute: u32,
+        value: *mut c_void,
+        size: usize,
+    }
+    type Set = unsafe extern "system" fn(HWND, *mut Data) -> BOOL;
+
+    let mut data = Data {
+        attribute,
+        value: (&raw mut value).cast(),
+        size: size_of::<T>(),
+    };
+    // SAFETY: user32 早已加载；函数签名与 gpui_windows 里的用法一致，data 指向的值在调用期间有效
+    let done = unsafe {
+        GetModuleHandleW(w!("user32.dll"))
+            .ok()
+            .and_then(|user32| GetProcAddress(user32, s!("SetWindowCompositionAttribute")))
+            .is_some_and(|set| {
+                let set: Set = std::mem::transmute(set);
+                set(hwnd, &mut data).as_bool()
+            })
+    };
+    if !done {
+        log::warn!("窗口合成属性 {attribute} 设置失败");
+    }
+}
+
+/// 挂起的 UWP 和其他虚拟桌面上的窗口“可见”但不显示。
+fn is_cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: 写入的是一个 u32
+    let queried = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    queried.is_ok() && cloaked != 0
 }
