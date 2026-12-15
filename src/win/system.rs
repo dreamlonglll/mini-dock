@@ -7,12 +7,13 @@ mod battery;
 mod clock;
 mod launcher;
 mod network;
+mod panel;
 mod volume;
 
 use std::cell::Cell;
 
 use anyhow::{Context as _, Result};
-use flume::Sender;
+use flume::{Receiver, Sender};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -86,21 +87,27 @@ pub enum Panel {
 #[derive(Clone)]
 pub struct System {
     waker: Waker,
+    panels: Sender<Panel>,
 }
 
 impl System {
     /// 开始跟踪。状态有变化就发 [`Event::Status`]，开始菜单开关时发 [`Event::StartMenu`]。
     pub fn start(events: Sender<Event>) -> Result<Self> {
+        let (panels, inbox) = flume::unbounded();
         let (ready, started) = flume::bounded(1);
         std::thread::Builder::new()
             .name("system".into())
-            .spawn(move || run(events, &ready))?;
+            .spawn(move || run(events, &inbox, &ready))?;
         Ok(Self {
             waker: started.recv().context("系统线程启动失败")??,
+            panels,
         })
     }
 
-    pub fn open(&self, _panel: Panel) {}
+    pub fn open(&self, panel: Panel) {
+        let _ = self.panels.send(panel);
+        self.waker.wake(Change::Panel);
+    }
 }
 
 /// 变了的东西，各占一位。
@@ -117,6 +124,8 @@ enum Change {
     StartMenu,
     /// Explorer 重启了
     Explorer,
+    /// 要打开面板
+    Panel,
 }
 
 /// 发给自己的窗口：wParam 是 [`Change`]
@@ -154,7 +163,11 @@ fn mark(change: usize) {
     CHANGES.set(CHANGES.get() | 1 << change);
 }
 
-fn run(events: Sender<Event>, ready: &Sender<windows::core::Result<Waker>>) {
+fn run(
+    events: Sender<Event>,
+    panels: &Receiver<Panel>,
+    ready: &Sender<windows::core::Result<Waker>>,
+) {
     let window = match listen::window(w!("MiniDockSystem"), Some(window_proc)) {
         Ok(window) => window,
         Err(error) => {
@@ -190,6 +203,9 @@ fn run(events: Sender<Event>, ready: &Sender<windows::core::Result<Waker>>) {
     }
     loop {
         tracker.update(CHANGES.take());
+        for panel in panels.try_iter() {
+            panel::open(panel, window);
+        }
         // 刚才查询的途中可能又有通知进来
         let timeout = if CHANGES.get() == 0 { INFINITE } else { 0 };
         if listen::wait(Some(tracker.clock.timer()), timeout) {
