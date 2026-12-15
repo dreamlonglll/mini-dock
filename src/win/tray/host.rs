@@ -28,8 +28,8 @@ use windows::{
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Shell::{
-                NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NIN_POPUPCLOSE,
-                NIN_POPUPOPEN,
+                IsUserAnAdmin, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION,
+                NIN_POPUPCLOSE, NIN_POPUPOPEN,
             },
             WindowsAndMessaging::*,
         },
@@ -290,10 +290,13 @@ fn create_windows() -> windows::core::Result<()> {
         if !RegisterShellHookWindow(tray).as_bool() {
             log::error!("收不到窗口闪烁的通知");
         }
-        // 默认收不到权限更低的程序发来的消息
-        let _ = ChangeWindowMessageFilterEx(tray, WM_COPYDATA, MSGFLT_ALLOW, None);
-        for message in (WM_USER + 50..=WM_USER + 85).chain([shell_hook()]) {
-            let _ = ChangeWindowMessageFilterEx(band, message, MSGFLT_ALLOW, None);
+        // 以管理员身份运行时，默认收不到普通程序发来的消息。平时不放开：收到的都会转给 Explorer，它自己都
+        // 不收沙盒里的程序的，不能让它们借我们绕过去
+        if IsUserAnAdmin().as_bool() {
+            let _ = ChangeWindowMessageFilterEx(tray, WM_COPYDATA, MSGFLT_ALLOW, None);
+            for message in (WM_USER + 50..=WM_USER + 85).chain([shell_hook()]) {
+                let _ = ChangeWindowMessageFilterEx(band, message, MSGFLT_ALLOW, None);
+            }
         }
     }
     Ok(())
