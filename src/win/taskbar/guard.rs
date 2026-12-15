@@ -38,6 +38,9 @@ const GUARD: &str = "--guard";
 
 /// 守护进程活不过这么久，说明有东西拦着它，重起也没用
 const TOO_SHORT: Duration = Duration::from_secs(3);
+/// 这么久之内没了超过 [`TOO_OFTEN`] 次，说明有东西一直在杀它。再重起，任务栏就会反复露出来又藏回去
+const WINDOW: Duration = Duration::from_secs(60);
+const TOO_OFTEN: usize = 3;
 /// 守护进程平时几十毫秒就起来，值得等一下：dock 一出来就能按新的工作区摆放。再慢就不陪它了
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -49,6 +52,8 @@ pub struct Guard {
     /// 守护进程从头到尾占着，用来等上一个实例的忙完
     lock: HANDLE,
     state: State,
+    /// 最近 [`WINDOW`] 之内没了几次，各在什么时候
+    lost: Vec<Instant>,
 }
 
 enum State {
@@ -65,6 +70,7 @@ impl Guard {
         Ok(Self {
             lock: lock()?,
             state: State::Absent,
+            lost: Vec::new(),
         })
     }
 
@@ -129,6 +135,9 @@ impl Guard {
                 let _ = unsafe { CloseHandle(process) };
                 log::warn!("守护进程没了");
                 ensure!(since.elapsed() > TOO_SHORT, "守护进程刚起来就没了");
+                self.lost.retain(|at| at.elapsed() < WINDOW);
+                self.lost.push(Instant::now());
+                ensure!(self.lost.len() <= TOO_OFTEN, "守护进程总是没了");
             }
         }
         Ok(())

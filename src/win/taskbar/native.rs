@@ -10,7 +10,7 @@ use anyhow::Result;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        System::Threading::GetCurrentProcessId,
+        System::Threading::{GetCurrentProcess, GetCurrentProcessId},
         UI::{
             Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
             WindowsAndMessaging::*,
@@ -48,8 +48,12 @@ fn is_stand_in(window: HWND) -> bool {
 }
 
 /// 主进程和守护进程的 exe 名字不同，但在同一个目录里。
+///
+/// 自己的路径也要问系统，不能用 `current_exe`：它照搬启动时的写法，大小写不同、经过目录联接都会对不上。
 pub fn is_ours(program: &str) -> bool {
-    std::env::current_exe().is_ok_and(|ours| Path::new(program).parent() == ours.parent())
+    // SAFETY: 当前进程的伪句柄一直有效
+    let ours = shell::program_path(unsafe { GetCurrentProcess() });
+    ours.is_some_and(|ours| Path::new(program).parent() == Path::new(&ours).parent())
 }
 
 /// Explorer 在各块屏幕上的任务栏。

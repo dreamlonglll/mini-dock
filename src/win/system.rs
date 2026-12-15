@@ -125,6 +125,8 @@ enum Change {
     StartMenu,
     /// Explorer 重启了
     Explorer,
+    /// 上次没连上它，再试一次
+    Reconnect,
     /// 要打开面板
     Panel,
 }
@@ -260,7 +262,10 @@ impl Tracker {
         }
         self.reporter.report(status);
 
-        if has(&[Change::Explorer]) || minute && self.launcher.is_lost() {
+        if has(&[Change::Explorer]) {
+            self.launcher.renew();
+        }
+        if has(&[Change::Explorer, Change::Reconnect]) || minute && self.launcher.is_lost() {
             self.launcher.reconnect();
         }
         self.reporter.report_start_menu(self.launcher.is_open());

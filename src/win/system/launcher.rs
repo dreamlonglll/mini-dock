@@ -47,6 +47,11 @@ impl Launcher {
         self.source.is_none()
     }
 
+    /// Explorer 又重启了，重试的次数重新算。
+    pub fn renew(&mut self) {
+        self.retries = RETRIES;
+    }
+
     pub fn reconnect(&mut self) {
         if let Some((source, subscription)) = self.source.take() {
             // SAFETY: 编号是它自己给的
@@ -63,7 +68,7 @@ impl Launcher {
                 if self.retries > 0 {
                     log::warn!("暂时不知道开始菜单有没有打开：{error}");
                     self.retries -= 1;
-                    self.waker.wake_after(Change::Explorer, RETRY);
+                    self.waker.wake_after(Change::Reconnect, RETRY);
                 }
             }
         }
