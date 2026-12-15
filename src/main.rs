@@ -37,6 +37,8 @@ use win::{
     tray::{Marks, Tray, TrayIcon},
 };
 
+/// 等这么久没有新的变化，就当停下来了
+const SETTLE: Duration = Duration::from_millis(300);
 /// 刚启动时最多等这么久就让 dock 升上来，见 [`Docks::ready`]
 const PATIENCE: Duration = Duration::from_millis(800);
 
@@ -83,6 +85,7 @@ fn main() -> Result<()> {
                     config,
                     config_path,
                     revision: 0,
+                    relayouts: 0,
                     saved: 0,
                     events,
                     order,
@@ -143,6 +146,8 @@ struct Docks {
     /// 配置每改一次加一，`saved` 是已经落盘的那一版
     revision: u32,
     saved: u32,
+    /// 收到过几次 [`Event::Relayout`]
+    relayouts: u32,
     events: Sender<Event>,
     order: Order,
     /// 按 `order` 排好的
@@ -212,11 +217,12 @@ impl Docks {
                 Event::Sunk => _ = self.hide_gone(cx),
                 Event::Relayout => {
                     // 一次改动会从每块底板各来一份通知，等系统摆完再处理，并去掉多余的
-                    cx.background_executor()
-                        .timer(Duration::from_millis(300))
-                        .await;
-                    if self.wanted_monitors() != self.monitors() {
-                        self.rebuild(cx);
+                    self.relayouts += 1;
+                    self.remind(SETTLE, Event::Relaid(self.relayouts), cx);
+                }
+                Event::Relaid(count) => {
+                    if count == self.relayouts {
+                        self.relayout(cx);
                     }
                 }
                 Event::SystemAnimation => {
@@ -257,16 +263,14 @@ impl Docks {
         if rebuild {
             self.rebuild(cx);
         } else {
-            for (monitor, layers) in self.layers(cx) {
-                layers.set_frame(window_frame(&monitor, &self.config));
-            }
+            self.place(cx);
             self.refresh_docks(cx);
         }
 
         // 停手一会儿再落盘和重取图标
         self.revision += 1;
         let settled = Event::Settled(self.revision);
-        self.remind(Duration::from_millis(300), settled, cx);
+        self.remind(SETTLE, settled, cx);
     }
 
     /// 过一会儿给自己发一个事件。
@@ -435,6 +439,38 @@ impl Docks {
                 })
             });
             drop(layers);
+        }
+    }
+
+    /// 按屏幕现在的样子重新摆放。只是工作区变了（任务栏藏起来或者回来了）就原地挪过去：重建窗口的话
+    /// dock 会消失一下，展开的托盘也会收起来。
+    fn relayout(&mut self, cx: &AsyncApp) {
+        let wanted = self.wanted_monitors();
+        let current = self.monitors();
+        if wanted == current {
+            return;
+        }
+        let kept = |(old, new): (&Monitor, &Monitor)| {
+            Monitor {
+                work: new.work,
+                ..*old
+            } == *new
+        };
+        if wanted.len() != current.len() || !current.iter().zip(&wanted).all(kept) {
+            return self.rebuild(cx);
+        }
+        self.close_menu(cx);
+        for ((monitor, _), wanted) in self.open.iter_mut().zip(wanted) {
+            *monitor = wanted;
+        }
+        self.place(cx);
+        self.each(cx, |_, _, cx| cx.notify());
+    }
+
+    /// 让各个窗口到自己该在的位置。
+    fn place(&self, cx: &AsyncApp) {
+        for (monitor, layers) in self.layers(cx) {
+            layers.set_frame(window_frame(&monitor, &self.config));
         }
     }
 

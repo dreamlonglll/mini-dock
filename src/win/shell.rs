@@ -70,6 +70,8 @@ pub enum Event {
     Sunk,
     /// 屏幕或工作区变了，需要重新摆放
     Relayout,
+    /// 第几次 [`Event::Relayout`] 之后等够了，没有更新的就该摆了
+    Relaid(u32),
     /// Windows 的“动画效果”开关变了
     SystemAnimation,
     /// 设置窗口里改了选项

@@ -382,8 +382,11 @@ impl Render for SettingsView {
                             .small()
                             .accessibility_label("隐藏系统任务栏")
                             .checked(dock.hide_taskbar)
-                            .on_click(cx.listener(|this, hidden: &bool, _, cx| {
-                                this.edit(cx, |config| config.dock.hide_taskbar = *hidden);
+                            // 不用控件给的新值：点得快时它还没来得及重画，连着两下会给出同一个
+                            .on_click(cx.listener(|this, _: &bool, _, cx| {
+                                this.edit(cx, |config| {
+                                    config.dock.hide_taskbar = !config.dock.hide_taskbar;
+                                });
                             }))
                             .into_any_element(),
                         false,
