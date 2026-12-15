@@ -5,13 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# crates.io 上的官方 `gpui` 停在 0.2.2；`gpui-pre` 是 Zed 的每周快照，快照之间 API 会变，所以锁死版本。
-# 0.3.16 要 Rust 1.98 还没稳定的特性，升级它之前先升工具链。
-gpui = { package = "gpui-pre", version = "=0.3.12" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }
-# 设置窗口的控件。0.10.0 锁的正是 gpui-pre 0.3.12，两者要一起升级，保证依赖树里只有一份 gpui
-gpui-component = "=0.10.0"
-gpui-kit-assets = "=0.10.0"
+# 界面框架和组件库。`gpui-fast` 是长桥维护的 gpui 分支：没有新画面时不唤醒界面线程，空闲几乎不占 CPU。
+# 代码里用 `gpui::` 指代它（见 main.rs），依赖树里只能有这一份 gpui，加别的界面库前先确认。
+# 锁死版本：这几个包每周发布，API 会变；gpui-fast 的具体版本由 Cargo.lock 固定。
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
 raw-window-handle = "0.6"
 
 anyhow = "1"

@@ -1,19 +1,19 @@
 //! 设置窗口。改动立即发给主循环，dock 实时跟着变；落盘由主循环在停手后统一做。
 
 use flume::Sender;
-use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, DisplayId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, WindowBounds, WindowOptions, div,
-    prelude::FluentBuilder as _, px, size,
-};
-use gpui_component::{
+use gpui::component::{
     ActiveTheme as _, Disableable as _, Root, Sizable as _, Theme, TitleBar,
     button::Button,
     h_flex,
     slider::{Slider, SliderEvent, SliderState},
     tab::{Tab, TabBar},
     v_flex,
+};
+use gpui::{
+    AnyElement, App, AppContext as _, Bounds, Context, DisplayId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 
 use crate::{

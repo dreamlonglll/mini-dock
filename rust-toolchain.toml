@@ -1,0 +1,5 @@
+# gpui-kit 0.12 用到了 1.98 还没有稳定的特性，所以单独锁定，不依赖本机的默认版本
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

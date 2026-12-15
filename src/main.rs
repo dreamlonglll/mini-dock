@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+extern crate gpui_kit as gpui;
+
 mod config;
 mod dock;
 mod layout;
@@ -48,8 +50,8 @@ fn main() -> Result<()> {
     let (events, inbox) = flume::unbounded();
     let shell = Shell::start(events.clone())?;
 
-    gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+    gpui::application()
+        .with_assets(gpui::assets::Assets)
         // 重建窗口时会有一瞬间一个窗口都没有，不能因此退出
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
@@ -104,7 +106,7 @@ struct Docks {
     foreground: isize,
     fullscreen: Vec<isize>,
     open: Vec<(Monitor, WindowHandle<DockView>)>,
-    settings: Option<WindowHandle<gpui_component::Root>>,
+    settings: Option<WindowHandle<gpui::component::Root>>,
 }
 
 impl Docks {
@@ -223,7 +225,7 @@ impl Docks {
             }
         } else {
             // 组件库只有设置窗口用，第一次打开时才初始化
-            cx.update(gpui_component::init);
+            cx.update(gpui::component::init);
         }
         // 初始化会按系统开关改写动画开关，改回我们自己的
         self.plays(cx);
