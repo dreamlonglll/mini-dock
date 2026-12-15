@@ -27,7 +27,7 @@ pub const LOCATE: usize = 3;
 
 const SIGNATURE: u32 = 0x3475_3423;
 
-/// 程序怎么称呼它的一个图标：给了 GUID 就只认 GUID，否则认窗口加编号。
+/// 程序怎么称呼它的一个图标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Name {
     pub owner: HWND,
@@ -36,11 +36,12 @@ pub struct Name {
 }
 
 impl Name {
-    /// 用 `self` 称呼的，是不是登记时叫 `icon` 的那个图标。
+    /// 用 `self` 称呼的，是不是登记时叫 `icon` 的那个图标。规则和 Explorer 一样：只要有一边给了 GUID 就只看
+    /// GUID，都没给才看窗口加编号。
     pub fn refers_to(&self, icon: &Name) -> bool {
-        match self.guid {
-            Some(_) => self.guid == icon.guid,
-            None => self.owner == icon.owner && self.uid == icon.uid,
+        match (self.guid, icon.guid) {
+            (None, None) => self.owner == icon.owner && self.uid == icon.uid,
+            (ours, theirs) => ours == theirs,
         }
     }
 }
@@ -566,7 +567,9 @@ pub mod tests {
         // 带 GUID 时窗口和编号可以不给
         assert!(name(0, 0, Some(SAMPLE_GUID)).refers_to(&tagged));
         assert!(!name(1, 2, Some(GUID::from_u128(1))).refers_to(&tagged));
+        // 窗口和编号相同，一个有 GUID 一个没有，是两个图标
         assert!(!tagged.refers_to(&plain));
+        assert!(!plain.refers_to(&tagged));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     mem, ptr,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -39,10 +39,11 @@ use windows::{
 };
 
 use super::{
-    Mark, Marks, TrayIcon, TrayInput,
+    Button, Mark, Marks, TrayIcon, TrayInput,
     area::{self, Area},
     flash::Flashes,
     front::{self, NOTIFY_CLASS, Pace, TRAY_CLASS},
+    lapse::Lapse,
     mouse::{self, Contact},
     relay::{self, Parcel},
     settings::{Settings, Store},
@@ -79,6 +80,10 @@ enum Timer {
     Follow,
     /// 补上漏掉的登记
     Recover,
+    /// 补完又等了一会儿，看看哪些图标一直没动静
+    Review,
+    /// 删掉的图标没有加回来，不留了
+    Linger,
     /// 补发 Explorer 没收到的消息
     Resend,
     /// 鼠标在图标上停够了
@@ -98,8 +103,10 @@ thread_local! {
 struct Host {
     events: Sender<Event>,
     pace: Pace,
-    /// 没守住最前面的话，那一刻已有的顶层窗口
-    lapse: Option<HashSet<isize>>,
+    /// 没守住最前面，或者刚守住、漏掉的还没补
+    lapse: Option<Lapse>,
+    /// 什么时候补完的，之后还要再看一眼
+    review: Option<(Instant, Lapse)>,
     /// 已经让所有程序登记过一遍了
     announced: bool,
     area: Area,
@@ -133,6 +140,7 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
         events,
         pace: Pace::default(),
         lapse: None,
+        review: None,
         announced: false,
         area: Area::default(),
         store,
@@ -254,7 +262,9 @@ impl Timer {
 
     fn from_id(id: usize) -> Option<Self> {
         use Timer::*;
-        let all = [Publish, Reload, Raise, Follow, Recover, Resend, Hover];
+        let all = [
+            Publish, Reload, Raise, Follow, Recover, Review, Linger, Resend, Hover,
+        ];
         all.into_iter().find(|timer| *timer as usize == id)
     }
 }
@@ -338,12 +348,7 @@ fn announce() {
 fn greet(windows: impl Iterator<Item = HWND>) {
     // SAFETY: 参数是常量字符串
     let message = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
-    // 别的虚拟桌面上的窗口也有角标，所以不用 shell 里那份“看得见的窗口”
-    // SAFETY: 只读查询
-    let is_app = |&window: &HWND| unsafe {
-        IsWindowVisible(window).as_bool() && shell::is_app_window(window)
-    };
-    for window in windows.filter(is_app) {
+    for window in windows.filter(|&window| is_app_window(window)) {
         // SAFETY: 只是发消息，不等对方处理；窗口没了就返回错误
         let _ = unsafe { SendNotifyMessageW(window, message, WPARAM(0), LPARAM(0)) };
     }
@@ -379,10 +384,13 @@ fn raise(cue: Cue) {
     }
     let now = with(|host| {
         if host.lapse.is_none() {
-            let windows = front::windows().into_iter();
-            host.lapse = Some(windows.map(|window| window.0 as isize).collect());
+            log::debug!("没守住最前面");
+            // 上一段还没看完的接着算，不然那时漏掉的就没人管了
+            let unfinished = host.review.take().map(|(_, lapse)| lapse);
+            host.lapse = unfinished.or_else(|| Some(Lapse::begin(host.area.owners())));
         }
         host.area.doubt_recent(Duration::from_secs(1));
+        host.area.unverify();
         cue == Cue::Timer || host.pace.stir(cue == Cue::Foreground)
     });
     if now {
@@ -395,8 +403,9 @@ fn raise(cue: Cue) {
 /// 没守住最前面的那段时间里，程序的消息直接进了 Explorer。安稳之后把漏掉的补上。
 ///
 /// 漏了哪些没处问：Explorer 只肯说某个图标在不在，不说它有哪些图标、回调消息是什么，只能请程序重新登记。但不能
-/// 每次都像启动时那样广播，否则开一次开始菜单，所有图标都要重来一遍。所以只请两种：看得出消息没收全的图标的主人；
-/// 这段时间里新开了窗口、我们却没见过它的图标的程序。
+/// 每次都像启动时那样广播，否则开一次开始菜单，所有图标都要重来一遍。所以只请这几种：看得出消息没收全的图标的主人；
+/// 这段时间里新开了窗口、我们却没见过它的图标的程序；过一会儿再看，图标可能变了却一直没动静的，见
+/// [`Area::doubt_missed`]。
 fn recover() {
     let tray = TRAY.get();
     // 这时程序来登记也到不了这里，或者问不了 Explorer。抢回来、补发完之后会再来
@@ -411,18 +420,18 @@ fn recover() {
         return greet(front::windows().into_iter());
     }
     let explorer = taskbar::explorer();
-    let lapse = with(|host| host.lapse.take());
-    if lapse.is_some()
-        && let Some(explorer) = explorer
-        && !forget_deleted(explorer)
-    {
-        with(|host| host.lapse = lapse);
-        return Timer::Recover.start(1000);
+    // 先去掉已经删了的，免得白请。没问完也接着往下做，它答得慢不该耽误新来的程序
+    if let Some(pause) = explorer.and_then(forget_deleted) {
+        Timer::Recover.start(pause);
+    }
+    // 问的途中可能又没守住，等抢回来再说
+    if !front::is_first(tray) {
+        return;
     }
     let mut owners = with(|host| host.area.take_doubtful());
-    if let Some(before) = lapse {
+    if let Some(lapse) = with(|host| host.lapse.take()) {
         let windows = front::windows();
-        let is_new = |window: &&HWND| !before.contains(&(window.0 as isize));
+        let is_new = |window: &&HWND| lapse.is_new(**window);
         // 有图标的不用再问。Explorer 自己的图标在它启动时就登记过了
         let icons = with(|host| host.area.owners().collect::<Vec<_>>()).into_iter();
         let known = icons.chain([tray]).chain(explorer);
@@ -436,6 +445,9 @@ fn recover() {
         }));
         // 任务栏对象也可能正好在这时连到了 Explorer，那样角标就一直到不了我们这里
         greet(windows.iter().filter(is_new).copied());
+        // 一直在变的图标，用不了多久就会自己再来更新
+        with(|host| host.review = Some((Instant::now(), lapse)));
+        Timer::Review.restart(2000);
     }
     for owner in owners {
         log::debug!("请窗口 {owner:?} 重新登记图标");
@@ -444,27 +456,28 @@ fn recover() {
     }
 }
 
-/// 挨个问 Explorer 图标还在不在，不在的就是刚才删了。返回问没问完。
-fn forget_deleted(explorer: HWND) -> bool {
-    for (name, show_tip) in with(|host| host.area.held_by(explorer)) {
-        // 等答复时程序可能又把它加了回来，那样答复就不算数了。所以先当作不知道，加回来时会重新记上
-        with(|host| host.area.hold(&name, HWND::default()));
-        match relay::holds(explorer, &name, show_tip) {
+/// 挨个问 Explorer 图标还在不在，不在的就是刚才删了。没问完的话，返回歇多久（毫秒）再接着问。
+fn forget_deleted(explorer: HWND) -> Option<u32> {
+    let started = Instant::now();
+    while let Some((name, show_tip)) = with(|host| host.area.unverified(explorer)) {
+        // 它答得慢的时候不能一口气问完，点图标的操作都在后面等着
+        if started.elapsed() > Duration::from_millis(100) {
+            return Some(20);
+        }
+        match relay::holds(explorer, &name, show_tip, false) {
+            Some(true) => with(|host| host.area.hold(&name, explorer)),
+            // 等答复时程序可能又把它加了回来，那就已经确认过了，这个答复不算数
             Some(false) => {
-                if with(|host| host.area.remove_unheld(&name)) {
+                if with(|host| host.area.remove_unverified(&name)) {
                     log::debug!("{name:?} 已经不在了");
                     publish_soon();
                 }
             }
-            answer => {
-                with(|host| host.area.hold(&name, explorer));
-                if answer.is_none() {
-                    return false;
-                }
-            }
+            // 卡住了
+            None => return Some(1000),
         }
     }
-    true
+    None
 }
 
 /// 真任务栏可能挪了地方，跟过去。它也是刚收到同样的通知，也许还没挪好，所以过一会儿再跟一次。
@@ -626,6 +639,20 @@ fn on_notify(mut parcel: Parcel) -> bool {
     if built_in {
         return accepted == Some(true);
     }
+    if notify.action == NIM_MODIFY
+        && accepted == Some(false)
+        && let Some(explorer) = explorer
+        && let Some(show_tip) = with(|host| host.area.held(&name, explorer))
+    {
+        // 图标本来在它那里，却不让改：要么是没守住的时候删掉了，要么是这次给的内容不合规矩，问一声才分得清。两种都
+        // 不能照着改，还要让程序知道没成，它才会重新添加
+        if relay::holds(explorer, &name, show_tip, awaited) == Some(false)
+            && with(|host| host.area.remove(&name))
+        {
+            publish_soon();
+        }
+        return false;
+    }
     // SAFETY: 只读查询
     let exists = unsafe { IsWindow(Some(name.owner)) }.as_bool();
     let (changed, doubtful) = with(|host| {
@@ -648,8 +675,11 @@ fn on_notify(mut parcel: Parcel) -> bool {
             _ => false,
         };
         // 拒绝重复添加，也说明它在那里
-        if accepted == Some(true) || notify.action == NIM_ADD && accepted.is_some() {
-            host.area.hold(&name, explorer.unwrap_or_default());
+        let repeated = notify.action == NIM_ADD && complete && accepted == Some(false);
+        if let Some(explorer) = explorer
+            && (accepted == Some(true) || repeated)
+        {
+            host.area.hold(&name, explorer);
         }
         (changed, host.area.is_doubtful())
     });
@@ -806,6 +836,16 @@ fn on_timer(timer: Timer) {
         Timer::Raise => raise(Cue::Timer),
         Timer::Follow => raise(Cue::Moved),
         Timer::Recover => recover(),
+        Timer::Review => {
+            with(|host| {
+                // 又没守住的话已经并到新的一段里了，等补完再看
+                if let Some((since, lapse)) = host.review.take() {
+                    host.area.doubt_missed(since, |owner| lapse.spent(owner));
+                }
+            });
+            recover();
+        }
+        Timer::Linger => with(Host::publish),
         Timer::Resend => {
             relay::resend();
             if relay::is_behind() {
@@ -893,6 +933,25 @@ fn on_input(id: u32, input: TrayInput, anchor: RECT) {
     for message in mouse::messages(input, contact.version) {
         contact.tell(message);
     }
+    if contact.callback.is_none() && input == TrayInput::Up(Button::Left) {
+        // 漏掉了它的登记，又没能请来重新登记，比如是管理员权限的程序。不知道怎么告诉它，至少把它的窗口叫出来
+        if let Some(window) = visible_window(contact.owner) {
+            shell::activate(window);
+        }
+    }
+}
+
+/// 图标主人看得见的主窗口。主人常常是个专门收消息的隐藏窗口，这时从同一个程序里找。
+fn visible_window(owner: HWND) -> Option<HWND> {
+    let process = taskbar::process(owner);
+    let mut windows = [owner].into_iter().chain(front::windows());
+    windows.find(|&window| taskbar::process(window) == process && is_app_window(window))
+}
+
+/// 会出现在任务栏上的窗口。别的虚拟桌面上的也算，所以不用 shell 里那份“看得见的窗口”。
+fn is_app_window(window: HWND) -> bool {
+    // SAFETY: 只读查询
+    unsafe { IsWindowVisible(window) }.as_bool() && shell::is_app_window(window)
 }
 
 impl Host {
@@ -905,6 +964,9 @@ impl Host {
         self.flashes.retain(exists);
 
         let icons = self.area.list(&self.settings);
+        if let Some(wait) = self.area.lingering() {
+            Timer::Linger.start(wait.as_millis() as u32 + 1);
+        }
         if icons != self.sent_icons {
             self.sent_icons.clone_from(&icons);
             // 主循环退出后没人收，忽略

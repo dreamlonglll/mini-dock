@@ -175,9 +175,7 @@ impl Backlog {
 pub fn relay(explorer: Option<HWND>, parcel: &Parcel, awaited: bool) -> Option<bool> {
     // 它不在就算了：它重新起来时，所有程序都会重新登记
     let target = explorer?;
-    // 有程序在等，就先搁着别的消息：途中每处理一条，时限都会重新算，Explorer 卡住时几个程序接连发来消息，先来的就得
-    // 等上好几倍。别的程序排在后面也不会更久，第一条等不到，之后的就不再等了
-    let how = if awaited { SMTO_BLOCK } else { SMTO_NORMAL };
+    let how = how(awaited);
     // 前面还有没送到的就得排队，先后不能乱。气泡只有一次机会，先问一声，没空就留到它有空的时候
     if !is_behind()
         && (!wire::has_balloon(&parcel.data) || is_free(target, how))
@@ -189,10 +187,16 @@ pub fn relay(explorer: Option<HWND>, parcel: &Parcel, awaited: bool) -> Option<b
     None
 }
 
-/// Explorer 还有没有这个图标。卡住了没答复时返回 `None`。
-pub fn holds(explorer: HWND, name: &Name, show_tip: bool) -> Option<bool> {
+/// 有程序在等答复的话，等 Explorer 时先搁着别的消息：途中每处理一条，时限都会重新算，Explorer 卡住时几个程序接连发来
+/// 消息，先来的就得等上好几倍。别的程序排在后面也不会更久，第一条等不到，之后的就不再等了。
+fn how(awaited: bool) -> SEND_MESSAGE_TIMEOUT_FLAGS {
+    if awaited { SMTO_BLOCK } else { SMTO_NORMAL }
+}
+
+/// Explorer 还有没有这个图标。卡住了没答复时返回 `None`。`awaited` 同 [`relay`]。
+pub fn holds(explorer: HWND, name: &Name, show_tip: bool, awaited: bool) -> Option<bool> {
     let sender = WPARAM(name.owner.0 as usize);
-    Parcel::new(sender, wire::probe(name, show_tip)).deliver(explorer, SMTO_NORMAL)
+    Parcel::new(sender, wire::probe(name, show_tip)).deliver(explorer, how(awaited))
 }
 
 /// 还有没送到的消息。
