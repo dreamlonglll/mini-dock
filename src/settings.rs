@@ -6,6 +6,7 @@ use gpui::component::{
     button::Button,
     h_flex,
     slider::{Slider, SliderEvent, SliderState},
+    switch::Switch,
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -22,7 +23,7 @@ use crate::{
 };
 
 const WIDTH: f32 = 480.0;
-const HEIGHT: f32 = 668.0;
+const HEIGHT: f32 = 737.0;
 
 const MODES: [(AnimationMode, &str); 3] = [
     (AnimationMode::Always, "始终播放"),
@@ -334,6 +335,20 @@ impl Render for SettingsView {
                             |c, v| c.dock.monitors = v,
                             cx,
                         ),
+                        false,
+                        cx,
+                    ))
+                    .child(row(
+                        "隐藏系统任务栏",
+                        "关掉或退出 mini-dock 后恢复",
+                        Switch::new("hide_taskbar")
+                            .small()
+                            .accessibility_label("隐藏系统任务栏")
+                            .checked(dock.hide_taskbar)
+                            .on_click(cx.listener(|this, hidden: &bool, _, cx| {
+                                this.edit(cx, |config| config.dock.hide_taskbar = *hidden);
+                            }))
+                            .into_any_element(),
                         false,
                         cx,
                     )),

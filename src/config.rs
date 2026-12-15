@@ -184,6 +184,7 @@ mod tests {
         config.animation.magnify = 1.35;
         config.dock.monitors = Monitors::Primary;
         config.dock.backdrop = Backdrop::Solid;
+        config.dock.hide_taskbar = false;
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(text.contains("speed = 0.85\n"), "{text}");
         assert_eq!(Config::parse(&text).unwrap(), config);
