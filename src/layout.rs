@@ -66,26 +66,19 @@ pub struct Focus {
     pub amount: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Slot {
-    pub left: f32,
-    pub width: f32,
-    /// 图标的放大倍数
-    pub scale: f32,
-}
-
-impl Slot {
-    pub fn center(&self) -> f32 {
-        self.left + self.width * 0.5
-    }
-}
-
+/// 一次排布。位置有两种量法：“格”是静止时的位置，最左边是 0，一个图标占一格；
+/// “像素”是放大之后实际画在哪里。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
-    pub slots: Vec<Slot>,
-    /// 底板的左右边
+    /// 底板的左右边（像素）
     pub left: f32,
     pub right: f32,
+    /// 格子之间每条边界的位置：（格，像素）
+    edges: Vec<(f32, f32)>,
+    metrics: Metrics,
+    /// 指针在第几格
+    focus: f32,
+    amount: f32,
 }
 
 impl Layout {
@@ -93,52 +86,112 @@ impl Layout {
     ///
     /// 放大时保持指针下的那一点不动、两侧向外让开，所以指针底下的图标不会溜走。
     pub fn new(width: f32, presence: &[f32], metrics: Metrics, focus: Focus) -> Self {
-        let slot = metrics.slot();
-        let rest_total: f32 = presence.iter().map(|p| slot * p.max(0.0)).sum();
-        let rest_left = (width - rest_total) * 0.5;
-
-        let mut rest = rest_left;
-        let mut grown = 0.0;
-        // 指针所在的静止坐标，对应到放大后的排布里是多少
-        let mut pointer = (focus.x <= rest_left).then_some(focus.x - rest_left);
-        let mut slots = Vec::with_capacity(presence.len());
+        let total: f32 = presence.iter().map(|p| p.max(0.0)).sum();
+        let mut layout = Self {
+            left: 0.0,
+            right: 0.0,
+            edges: Vec::with_capacity(presence.len() + 1),
+            metrics,
+            focus: (focus.x - width * 0.5) / metrics.slot() + total * 0.5,
+            amount: focus.amount,
+        };
+        // 先从 0 排起，再整体平移到指针下的那一点不动的位置
+        let (mut place, mut x) = (0.0, 0.0);
+        layout.edges.push((place, x));
         for p in presence.iter().map(|p| p.max(0.0)) {
-            let rest_width = slot * p;
-            let center = rest + rest_width * 0.5;
-            let near = falloff((center - focus.x).abs() / (slot * REACH));
-            let scale = 1.0 + (metrics.magnify - 1.0) * focus.amount * near;
-            let grown_width = (metrics.icon * scale + SPACING) * p;
-            if pointer.is_none() && focus.x <= rest + rest_width {
-                let fraction = (focus.x - rest) / rest_width.max(f32::EPSILON);
-                pointer = Some(grown + fraction * grown_width);
-            }
-            slots.push(Slot {
-                left: grown,
-                width: grown_width,
-                scale,
-            });
-            rest += rest_width;
-            grown += grown_width;
+            let scale = layout.scale(place + p * 0.5);
+            place += p;
+            x += (metrics.icon * scale + SPACING) * p;
+            layout.edges.push((place, x));
         }
-        let pointer = pointer.unwrap_or(grown + focus.x - rest);
+        let origin = focus.x - layout.x(layout.focus);
+        for edge in &mut layout.edges {
+            edge.1 += origin;
+        }
+        layout.left = origin - PADDING;
+        layout.right = origin + x + PADDING;
+        layout
+    }
 
-        let origin = focus.x - pointer;
-        for slot in &mut slots {
-            slot.left += origin;
-        }
-        Self {
-            slots,
-            left: origin - PADDING,
-            right: origin + grown + PADDING,
-        }
+    /// 中心在第 `place` 格的图标画在哪里：中心（像素）和放大倍数。
+    pub fn icon(&self, place: f32) -> (f32, f32) {
+        (self.x(place), self.scale(place))
+    }
+
+    /// 像素换算成格，是 [`Self::icon`] 的反过来。
+    pub fn place(&self, x: f32) -> f32 {
+        let edges = self.edges.iter().map(|(place, x)| (*x, *place));
+        convert(edges, 1.0 / self.metrics.slot(), x)
     }
 
     /// 指针落在哪个图标的格子里。
     pub fn hit(&self, x: f32) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|slot| (slot.left..slot.left + slot.width).contains(&x))
+        self.edges
+            .windows(2)
+            .position(|edges| (edges[0].1..edges[1].1).contains(&x))
     }
+
+    fn x(&self, place: f32) -> f32 {
+        convert(self.edges.iter().copied(), self.metrics.slot(), place)
+    }
+
+    fn scale(&self, place: f32) -> f32 {
+        let near = falloff((place - self.focus).abs() / REACH);
+        1.0 + (self.metrics.magnify - 1.0) * self.amount * near
+    }
+}
+
+/// 每个图标的中心在第几格。
+pub fn centers(presence: &[f32]) -> Vec<f32> {
+    let mut left = 0.0;
+    let center = |p: &f32| {
+        let p = p.max(0.0);
+        left += p;
+        left - p * 0.5
+    };
+    presence.iter().map(center).collect()
+}
+
+/// 拖着的图标现在排第 `index`，中心被拖到了第 `place` 格，它该排第几。
+pub fn destination(presence: &[f32], index: usize, place: f32) -> usize {
+    // 越过边界一点才换位，免得停在边界上时来回跳
+    const STICKY: f32 = 0.06;
+    let mut left = 0.0;
+    let mut found = None;
+    for (slot, p) in presence.iter().map(|p| p.max(0.0)).enumerate() {
+        let right = left + p;
+        if slot == index && (left - STICKY..=right + STICKY).contains(&place) {
+            return index;
+        }
+        if found.is_none() && place < right {
+            found = Some(slot);
+        }
+        left = right;
+    }
+    found.unwrap_or(presence.len().saturating_sub(1))
+}
+
+/// 拖到两头以外时越拖越沉，最多再出去一点，不会离开底板。
+pub fn hold(place: f32, presence: &[f32]) -> f32 {
+    const SLACK: f32 = 0.15;
+    let total: f32 = presence.iter().map(|p| p.max(0.0)).sum();
+    let inside = place.clamp(0.5, (total - 0.5).max(0.5));
+    let over = place - inside;
+    inside + over * SLACK / (SLACK + over.abs())
+}
+
+/// 按一串从小到大的对应点换算：两点之间按比例，两头以外按 `slope` 延伸。
+fn convert(mut points: impl Iterator<Item = (f32, f32)>, slope: f32, value: f32) -> f32 {
+    let (mut from, mut to) = points.next().unwrap_or_default();
+    if value > from {
+        for (next_from, next_to) in points {
+            if value <= next_from {
+                return to + (value - from) / (next_from - from) * (next_to - to);
+            }
+            (from, to) = (next_from, next_to);
+        }
+    }
+    to + (value - from) * slope
 }
 
 /// 升余弦：中心为 1，边缘为 0，两端斜率都是 0，放大区移动时没有折角。
@@ -164,26 +217,29 @@ mod tests {
         Layout::new(WIDTH, &[1.0; 8], METRICS, Focus { x, amount })
     }
 
+    /// 8 个图标各自的（中心，放大倍数）
+    fn icons(layout: &Layout) -> Vec<(f32, f32)> {
+        let centers = centers(&[1.0; 8]);
+        centers.iter().map(|place| layout.icon(*place)).collect()
+    }
+
     #[test]
     fn 静止时居中且等宽() {
         let layout = at(300.0, 0.0);
         assert!((layout.left + layout.right - WIDTH).abs() < 0.01);
-        assert!(
-            layout
-                .slots
-                .iter()
-                .all(|s| s.width == 48.0 && s.scale == 1.0)
-        );
+        for (index, (center, scale)) in icons(&layout).into_iter().enumerate() {
+            assert!((center - (WIDTH * 0.5 + (index as f32 - 3.5) * 48.0)).abs() < 0.01);
+            assert_eq!(scale, 1.0);
+        }
     }
 
     #[test]
     fn 放大后图标不重叠() {
         let layout = at(960.0, 1.0);
-        for pair in layout.slots.windows(2) {
-            assert!((pair[0].left + pair[0].width - pair[1].left).abs() < 0.01);
-            let gap = (pair[1].center() - METRICS.icon * pair[1].scale * 0.5)
-                - (pair[0].center() + METRICS.icon * pair[0].scale * 0.5);
-            assert!(gap > 0.0);
+        for pair in icons(&layout).windows(2) {
+            let gap = (pair[1].0 - METRICS.icon * pair[1].1 * 0.5)
+                - (pair[0].0 + METRICS.icon * pair[0].1 * 0.5);
+            assert!((gap - SPACING).abs() < 0.01);
         }
     }
 
@@ -205,9 +261,9 @@ mod tests {
         let mut last = at(700.0, 1.0);
         for i in 1..2000 {
             let next = at(700.0 + i as f32 * 0.25, 1.0);
-            for (a, b) in last.slots.iter().zip(&next.slots) {
-                assert!((a.left - b.left).abs() < 0.5);
-                assert!((a.scale - b.scale).abs() < 0.01);
+            for (a, b) in icons(&last).into_iter().zip(icons(&next)) {
+                assert!((a.0 - b.0).abs() < 0.5);
+                assert!((a.1 - b.1).abs() < 0.01);
             }
             last = next;
         }
@@ -258,8 +314,50 @@ mod tests {
                 amount: 1.0,
             },
         );
-        assert!(layout.slots.is_empty());
         assert!((layout.left + layout.right - WIDTH).abs() < 0.01);
         assert_eq!(layout.hit(960.0), None);
+    }
+
+    #[test]
+    fn 格和像素能来回换算() {
+        // 中间那个正在离开，已经不占宽度
+        let presence = [1.0, 0.4, 0.0, 1.0, 1.0];
+        let focus = Focus {
+            x: 930.0,
+            amount: 0.7,
+        };
+        let layout = Layout::new(WIDTH, &presence, METRICS, focus);
+        for step in -10..60 {
+            let place = step as f32 * 0.1;
+            let back = layout.place(layout.icon(place).0);
+            assert!((back - place).abs() < 1e-3, "{place} -> {back}");
+        }
+    }
+
+    #[test]
+    fn 拖过邻居一半才换位且不抖() {
+        let all = [1.0; 4];
+        assert_eq!(destination(&all, 1, 1.5), 1);
+        assert_eq!(destination(&all, 1, 2.05), 1);
+        assert_eq!(destination(&all, 1, 2.1), 2);
+        // 换过去之后退回同一点，不会马上又换回来
+        assert_eq!(destination(&all, 2, 2.05), 2);
+        assert_eq!(destination(&all, 2, 1.95), 2);
+        assert_eq!(destination(&all, 2, 1.9), 1);
+        // 一下拖出很远，直接到头
+        assert_eq!(destination(&all, 1, 9.0), 3);
+        assert_eq!(destination(&all, 1, -9.0), 0);
+    }
+
+    #[test]
+    fn 拖出两头时越来越沉() {
+        let all = [1.0; 4];
+        assert_eq!(hold(2.0, &all), 2.0);
+        assert!((hold(3.51, &all) - 3.51).abs() < 0.002);
+        let (near, far) = (hold(4.0, &all), hold(40.0, &all));
+        assert!(near < far && far < 3.65);
+        assert!(hold(-40.0, &all) > 0.35);
+        // 只有一个图标也不会出错
+        assert!((hold(0.5, &[0.3]) - 0.5).abs() < 1e-6);
     }
 }

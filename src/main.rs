@@ -6,6 +6,7 @@ mod config;
 mod dock;
 mod layout;
 mod motion;
+mod order;
 mod settings;
 mod win;
 
@@ -24,6 +25,7 @@ use windows::Win32::Foundation::RECT;
 
 use config::{Config, Monitors};
 use dock::DockView;
+use order::Order;
 use settings::SettingsView;
 use win::{
     monitor::{self, Monitor},
@@ -47,6 +49,8 @@ fn main() -> Result<()> {
         Config::default()
     });
 
+    let order = Order::load(dir.join("order.txt"));
+
     let (events, inbox) = flume::unbounded();
     let shell = Shell::start(events.clone())?;
 
@@ -63,6 +67,7 @@ fn main() -> Result<()> {
                     revision: 0,
                     saved: 0,
                     events,
+                    order,
                     apps: Vec::new(),
                     foreground: 0,
                     fullscreen: Vec::new(),
@@ -102,6 +107,8 @@ struct Docks {
     revision: u32,
     saved: u32,
     events: Sender<Event>,
+    order: Order,
+    /// 按 `order` 排好的
     apps: Vec<shell::App>,
     foreground: isize,
     fullscreen: Vec<isize>,
@@ -115,7 +122,11 @@ impl Docks {
             match event {
                 Event::Apps(apps) => {
                     self.apps = apps;
-                    self.each(cx, |view, docks, cx| view.set_apps(&docks.apps, cx));
+                    self.show_apps(cx);
+                }
+                Event::Reordered { apps, moved } => {
+                    self.order.record(&apps, &moved);
+                    self.show_apps(cx);
                 }
                 Event::Foreground(window) => {
                     self.foreground = window;
@@ -245,6 +256,11 @@ impl Docks {
         Ok(())
     }
 
+    fn show_apps(&mut self, cx: &AsyncApp) {
+        self.order.arrange(&mut self.apps);
+        self.each(cx, |view, docks, cx| view.set_apps(&docks.apps, cx));
+    }
+
     fn each(&self, cx: &AsyncApp, f: impl Fn(&mut DockView, &Self, &mut gpui::Context<DockView>)) {
         cx.update(|cx| {
             for (_, window) in &self.open {
@@ -319,6 +335,7 @@ impl Docks {
     ) -> Result<WindowHandle<DockView>> {
         let view = DockView::new(
             self.shell.clone(),
+            self.events.clone(),
             self.config.clone(),
             plays,
             monitor.scale,

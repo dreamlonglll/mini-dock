@@ -27,6 +27,8 @@ pub const PRESS: Token = Token::new(0.14, 1.0);
 pub const ENTER: Token = Token::new(0.36, 0.82);
 /// 图标离开：比出现快
 pub const EXIT: Token = Token::new(0.24, 1.0);
+/// 换位时让到旁边，以及松手后归位
+pub const SHIFT: Token = Token::new(0.26, 1.0);
 /// 指示条在窗口之间切换
 pub const INDICATOR: Token = Token::new(0.24, 1.0);
 
@@ -91,6 +93,22 @@ impl Spring {
         };
     }
 
+    /// 起算点变了，当前值跟着改，画面上的位置和速度都不变。
+    pub fn nudge(&mut self, by: f32) {
+        self.state.position += by;
+    }
+
+    /// 由指针牵着走，同时记下速度，松手后弹簧接着动。速度不超过 `limit`，免得甩出去太远。
+    pub fn drag_to(&mut self, value: f32, limit: f32, dt: f32) {
+        let velocity = (value - self.state.position) / dt.max(f32::EPSILON);
+        // 和上一帧平均，单独一帧的速度很不稳
+        let velocity = (self.state.velocity + velocity) * 0.5;
+        self.state = SpringState {
+            position: value,
+            velocity: velocity.clamp(-limit, limit),
+        };
+    }
+
     /// 推进一帧，返回是否还在动。`epsilon` 是视觉上可以忽略的残差。
     pub fn tick(&mut self, token: Token, epsilon: f32, tick: Tick) -> bool {
         let config = token.config();
@@ -139,7 +157,7 @@ mod tests {
 
     #[test]
     fn 高频动作无回弹且够快() {
-        for token in [HOVER_IN, HOVER_OUT, PRESS, EXIT, INDICATOR] {
+        for token in [HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR] {
             let mut spring = Spring::at(0.0);
             spring.set_target(1.0);
             let (frames, peak) = run(&mut spring, token);
@@ -178,6 +196,26 @@ mod tests {
         assert!(spring.value() > before);
         run(&mut spring, HOVER_OUT);
         assert_eq!(spring.value(), 0.0);
+    }
+
+    #[test]
+    fn 松手后接着拖动的速度() {
+        let mut spring = Spring::at(0.0);
+        for step in 1..=10 {
+            spring.drag_to(step as f32 * 0.01, 5.0, FRAME.dt);
+        }
+        let released = spring.value();
+        spring.tick(SHIFT, 0.002, Tick { dt: 0.001, ..FRAME });
+        assert!(spring.value() > released, "松手瞬间掉头了");
+        run(&mut spring, SHIFT);
+        assert_eq!(spring.value(), 0.0);
+
+        // 按着不动一会儿再松手，就没有余速
+        for _ in 0..20 {
+            spring.drag_to(0.3, 5.0, FRAME.dt);
+        }
+        spring.tick(SHIFT, 0.002, Tick { dt: 0.001, ..FRAME });
+        assert!(spring.value() < 0.3);
     }
 
     #[test]

@@ -64,6 +64,11 @@ pub enum Event {
     Config(Config),
     /// 这个版本的配置之后没有再变，可以落盘了
     Settled(u32),
+    /// 用户把图标 `moved` 拖到了别处，`apps` 是现在从左到右的应用
+    Reordered {
+        apps: Vec<String>,
+        moved: String,
+    },
     /// 打开设置窗口，放在这块屏幕上（HMONITOR）
     OpenSettings(isize),
     Quit,
@@ -387,7 +392,7 @@ impl Worker {
                 icons,
             });
         }
-        // 顺序固定为先来后到：已有的保持原位，新来的排在后面
+        // 顺序固定为先来后到：已有的保持原位，新来的排在后面。用户拖出来的顺序由主循环套用
         let position = |app: &App| self.apps.iter().position(|old| old.id == app.id);
         apps.sort_by_key(|app| position(app).unwrap_or(usize::MAX));
         if apps != self.apps {

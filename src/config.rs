@@ -144,13 +144,17 @@ impl Config {
             .with_context(|| format!("{} 格式有误", path.display()))
     }
 
-    /// 先写临时文件再改名，中途断电或被杀也不会留下半份配置。
     pub fn save(&self, path: &Path) -> Result<()> {
-        let temporary = path.with_extension("toml.tmp");
-        std::fs::write(&temporary, toml::to_string_pretty(self)?)
-            .and_then(|()| std::fs::rename(&temporary, path))
-            .with_context(|| format!("保存 {} 失败", path.display()))
+        write(path, &toml::to_string_pretty(self)?)
     }
+}
+
+/// 先写临时文件再改名，中途断电或被杀也不会留下半份。
+pub fn write(path: &Path, text: &str) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, text)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .with_context(|| format!("保存 {} 失败", path.display()))
 }
 
 /// 配置目录，没有就创建。`MINI_DOCK_CONFIG_DIR` 可以改到别处，测试用它隔离用户的真实配置。
