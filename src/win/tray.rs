@@ -4,6 +4,7 @@ mod area;
 mod flash;
 mod front;
 mod host;
+mod lapse;
 mod mouse;
 mod relay;
 mod settings;

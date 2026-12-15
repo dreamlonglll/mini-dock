@@ -646,7 +646,7 @@ fn exclusive_monitor() -> Option<isize> {
     }
 }
 
-fn activate(window: HWND) {
+pub(super) fn activate(window: HWND) {
     // SAFETY: 对别的进程的窗口只用异步版本，对方卡死也不会拖住我们
     unsafe {
         if IsIconic(window).as_bool() {

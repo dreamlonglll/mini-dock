@@ -50,7 +50,8 @@ pub fn parameters(message: u32, version: u32, uid: u32, at: POINT) -> (WPARAM, L
 pub struct Contact {
     pub owner: HWND,
     pub uid: u32,
-    pub callback: u32,
+    /// 不知道时为空，0 表示程序不要回调
+    pub callback: Option<u32>,
     pub version: u32,
     /// 图标上次被操作时在屏幕上的位置
     pub anchor: RECT,
@@ -76,13 +77,13 @@ pub fn hover_time() -> u32 {
 impl Contact {
     /// 不等程序处理完：它可能正忙，也可能就此弹出菜单、很久才返回。
     pub fn tell(&self, message: u32) {
-        if self.callback == 0 {
+        let Some(callback) = self.callback.filter(|callback| *callback != 0) else {
             return;
-        }
+        };
         let at = cursor_in(self.anchor);
         let (wparam, lparam) = parameters(message, self.version, self.uid, at);
         // SAFETY: 只是发消息，窗口没了就返回错误
-        let sent = unsafe { SendNotifyMessageW(self.owner, self.callback, wparam, lparam) };
+        let sent = unsafe { SendNotifyMessageW(self.owner, callback, wparam, lparam) };
         if let Err(error) = sent {
             log::debug!("消息 {message:#x} 没能发给 {:?}：{error}", self.owner);
         }
