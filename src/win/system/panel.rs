@@ -12,8 +12,8 @@ use windows::{
         System::{
             StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
             Threading::{
-                GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                GetCurrentThreadId, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION,
             },
             Variant::VARIANT,
         },
@@ -24,7 +24,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, Interface as _, PWSTR, Result, w},
+    core::{BOOL, HSTRING, Interface as _, w},
 };
 
 use super::Panel;
@@ -204,42 +204,28 @@ fn foreground() -> HWND {
 /// 窗口所属程序的权限是不是比我们高，比如我们是普通权限，它是管理员权限。
 fn outranks_us(window: HWND) -> bool {
     let mut token = HANDLE::default();
-    // 打不开它的令牌就是权限更高
-    !window.is_invalid()
-        && with_process(window, |process| {
-            // SAFETY: 句柄有效，令牌用完即关
-            unsafe {
-                OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
-                CloseHandle(token)
-            }
+    // SAFETY: 句柄用完即关
+    let opened = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            taskbar::process(window),
+        )
+        .and_then(|process| {
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            let _ = CloseHandle(process);
+            opened?;
+            CloseHandle(token)
         })
-        .is_err()
+    };
+    // 打不开它的令牌就是权限更高
+    !window.is_invalid() && opened.is_err()
 }
 
 /// 通知中心开着时一定在前台，它一失去前台就会关。
 fn is_notification_center(window: HWND) -> bool {
-    let path = with_process(window, |process| {
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let start = PWSTR(buffer.as_mut_ptr());
-        // SAFETY: 缓冲区大小随参数带过去
-        unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, start, &mut length) }?;
-        Ok(String::from_utf16_lossy(&buffer[..length as usize]))
-    });
     shell::class_name(window) == "Windows.UI.Core.CoreWindow"
-        && path.is_ok_and(|path| path.ends_with("\\ShellExperienceHost.exe"))
-}
-
-/// 打开窗口所属的进程用一下。
-fn with_process<T>(window: HWND, f: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
-    let process = taskbar::process(window);
-    // SAFETY: 句柄用完即关
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process)?;
-        let result = f(process);
-        let _ = CloseHandle(process);
-        result
-    }
+        && shell::program(window).is_some_and(|path| path.ends_with("\\ShellExperienceHost.exe"))
 }
 
 #[cfg(test)]

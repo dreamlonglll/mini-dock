@@ -1,6 +1,9 @@
 //! 原生任务栏本身：查和改自动隐藏、显隐、恢复，以及原始状态的落盘。主进程和守护进程共用。
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::Result;
 use windows::{
@@ -15,7 +18,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::config;
+use crate::{config, win::shell};
 
 const PRIMARY: PCWSTR = w!("Shell_TrayWnd");
 /// 副屏上的任务栏，每块屏幕一个
@@ -31,9 +34,17 @@ pub fn explorer() -> Option<HWND> {
     let (ours, shell) = unsafe { (GetCurrentProcessId(), process(GetShellWindow())) };
     windows(PRIMARY).find(|&window| {
         let owner = process(window);
-        // 桌面和任务栏同属一个 Explorer。它刚起来时还没有桌面，这时只要不是自己的就认
-        owner != ours && (shell == 0 || owner == shell)
+        // 桌面和任务栏同属一个 Explorer。它刚起来时还没有桌面，这时只要不是自己人就认
+        owner != ours && (owner == shell || shell == 0 && !is_stand_in(window))
     })
+}
+
+/// 是不是托盘线程的替身。从守护进程看过去，它是别的进程的窗口，但程序和我们在同一个目录里。
+fn is_stand_in(window: HWND) -> bool {
+    let program = shell::program(window);
+    let ours = std::env::current_exe();
+    program
+        .is_some_and(|program| ours.is_ok_and(|ours| Path::new(&program).parent() == ours.parent()))
 }
 
 /// Explorer 在各块屏幕上的任务栏。
@@ -66,7 +77,7 @@ pub fn process(window: HWND) -> u32 {
 
 /// 是不是任务栏。参数只会是 Explorer 的窗口。
 pub fn is_taskbar(window: HWND) -> bool {
-    let class = crate::win::shell::class_name(window);
+    let class = shell::class_name(window);
     class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
 }
 
