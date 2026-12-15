@@ -5,8 +5,8 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Result;
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WAIT_ABANDONED_0, WAIT_OBJECT_0, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
+        Foundation::{HWND, LPARAM, WPARAM},
+        System::Threading::GetCurrentProcessId,
         UI::{
             Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
             WindowsAndMessaging::*,
@@ -194,55 +194,6 @@ impl Record {
 /// 我们只会打开自动隐藏，所以现在没开的话，一定是用户的意思；开着就分不清，以记下的为准。
 pub fn original(recorded: Option<bool>, current: bool) -> bool {
     current && recorded.unwrap_or(true)
-}
-
-/// 建一个不显示的顶层窗口。只收消息的窗口（`HWND_MESSAGE`）收不到系统广播。
-pub fn listener(class: PCWSTR, proc: WNDPROC) -> windows::core::Result<HWND> {
-    // SAFETY: 类名是常量，窗口过程和进程一样长命
-    unsafe {
-        let instance = GetModuleHandleW(None)?.into();
-        RegisterClassW(&WNDCLASSW {
-            lpfnWndProc: proc,
-            hInstance: instance,
-            lpszClassName: class,
-            ..Default::default()
-        });
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class,
-            None,
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(instance),
-            None,
-        )
-    }
-}
-
-/// 等句柄有动静，或者来了消息就处理完。返回是不是句柄有了动静，这时还没处理消息。
-pub fn wait(handle: Option<HANDLE>, timeout: u32) -> bool {
-    let mut message = MSG::default();
-    // SAFETY: 标准的消息循环；句柄由调用方保证有效
-    unsafe {
-        let woken = MsgWaitForMultipleObjectsEx(
-            handle.as_ref().map(std::slice::from_ref),
-            timeout,
-            QS_ALLINPUT,
-            MWMO_INPUTAVAILABLE,
-        );
-        if handle.is_some() && (woken == WAIT_OBJECT_0 || woken == WAIT_ABANDONED_0) {
-            return true;
-        }
-        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-            DispatchMessageW(&message);
-        }
-    }
-    false
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ use windows::{
     core::w,
 };
 
+use super::listen;
 use guard::Guard;
 use native::Record;
 
@@ -132,7 +133,7 @@ fn run(ready: &Sender<Result<isize>>) {
     }
     loop {
         let guard = KEEPER.with_borrow(|keeper| keeper.as_ref().and_then(|k| k.guard.handle()));
-        if native::wait(guard, INFINITE) {
+        if listen::wait(guard, INFINITE) {
             let lost = KEEPER.with_borrow_mut(|keeper| keeper.as_mut().map(|k| k.guard.signaled()));
             if let Some(Err(error)) = lost {
                 give_up(&error);
@@ -153,7 +154,7 @@ fn start(ready: &Sender<Result<isize>>) -> Result<()> {
         explorer: 0,
         refused: false,
     }));
-    let window = native::listener(w!("MiniDockTaskbar"), Some(window_proc))?;
+    let window = listen::window(w!("MiniDockTaskbar"), Some(window_proc))?;
     // 以管理员身份运行时，默认收不到 Explorer 发来的消息
     // SAFETY: 是自己的窗口
     let _ = unsafe {

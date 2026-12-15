@@ -27,7 +27,7 @@ use windows::{
 };
 
 use super::native::{self, Record};
-use crate::win;
+use crate::win::{self, listen};
 
 /// 中间进程和守护进程的第一个参数，后面都跟着主进程的进程号和创建时间
 const LAUNCH: &str = "--guard-launch";
@@ -192,12 +192,12 @@ fn watch(process: u32, created: u64) -> Result<()> {
             process,
         )
     };
-    native::listener(w!("MiniDockGuard"), Some(guard_proc))?;
+    listen::window(w!("MiniDockGuard"), Some(guard_proc))?;
     // 打不开，或者进程号已经归了别人，都说明主进程已经没了
     if let Ok(main) = main
         && born(main) == Ok(created)
     {
-        while !native::wait(Some(main), INFINITE) {}
+        while !listen::wait(Some(main), INFINITE) {}
     }
     recover()
 }
@@ -216,7 +216,7 @@ fn recover() -> Result<()> {
         if tries == 60 {
             bail!("恢复不了任务栏，下次启动时再试");
         }
-        native::wait(None, 500);
+        listen::wait(None, 500);
     }
     record.clear();
     log::info!("任务栏已恢复");
