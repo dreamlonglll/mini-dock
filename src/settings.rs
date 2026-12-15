@@ -1,5 +1,7 @@
 //! 设置窗口。改动立即发给主循环，dock 实时跟着变；落盘由主循环在停手后统一做。
 
+use std::time::Instant;
+
 use flume::Sender;
 use gpui::component::{
     ActiveTheme as _, Disableable as _, Root, Sizable as _, Theme, TitleBar,
@@ -18,6 +20,7 @@ use gpui::{
 
 use crate::{
     config::{self, AnimationMode, Backdrop, Config, Monitors, Range},
+    motion::{self, Spring, Tick},
     win::{self, shell::Event},
 };
 
@@ -44,6 +47,11 @@ pub struct SettingsView {
     magnify: Entity<SliderState>,
     icon_size: Entity<SliderState>,
     gap: Entity<SliderState>,
+    /// 恢复默认后正在滑回去的滑块，以及各自从哪里滑到哪里
+    travels: Vec<(Entity<SliderState>, f32, f32)>,
+    /// 滑了多远：0 刚开始，1 到了
+    progress: Spring,
+    last_frame: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -92,8 +100,10 @@ impl SettingsView {
                     .step(range.step)
                     .default_value(value)
             });
-            subscriptions.push(cx.subscribe(&state, move |this, _, event, cx| {
+            subscriptions.push(cx.subscribe(&state, move |this, state, event, cx| {
                 if let SliderEvent::Change(value) = event {
+                    // 滑回去的途中被抓住了，以手为准
+                    this.travels.retain(|(slider, ..)| *slider != state);
                     let value = range.normalize(value.end(), range.min);
                     this.edit(cx, |config| set(config, value));
                 }
@@ -112,6 +122,9 @@ impl SettingsView {
             gap: slider(config::GAP, dock.gap, |c, v| c.dock.gap = v),
             config,
             events,
+            travels: Vec::new(),
+            progress: Spring::at(1.0),
+            last_frame: None,
             _subscriptions: subscriptions,
         }
     }
@@ -129,13 +142,37 @@ impl SettingsView {
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit(cx, |config| *config = Config::default());
         let Config { animation, dock } = self.config.clone();
-        for (slider, value) in [
+        let sliders = [
             (&self.speed, animation.speed),
             (&self.magnify, animation.magnify),
             (&self.icon_size, dock.icon_size),
             (&self.gap, dock.gap),
-        ] {
+        ];
+        // 设置已经生效了，滑块自己滑过去，看得出是哪几项变了
+        let travels =
+            sliders.map(|(slider, to)| (slider.clone(), slider.read(cx).value().end(), to));
+        self.travels = travels.into();
+        self.progress.jump(0.0);
+        self.last_frame = None;
+        self.travel(window, cx);
+    }
+
+    /// 让滑块往新的值走一帧。
+    fn travel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let elapsed = self.last_frame.replace(now).map(|last| now - last);
+        let animation = &self.config.animation;
+        let plays = animation.mode.plays(win::system_animations_enabled());
+        let tick = Tick::after(elapsed, animation.speed, plays);
+        let moving = self.progress.tick(motion::SHIFT, 0.002, tick);
+        for (slider, from, to) in &self.travels {
+            let value = from + (to - from) * self.progress.value();
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+        if moving {
+            cx.on_next_frame(window, Self::travel);
+        } else {
+            self.travels.clear();
         }
     }
 
