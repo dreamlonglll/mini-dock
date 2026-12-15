@@ -463,7 +463,7 @@ pub(super) fn program(window: HWND) -> Option<String> {
     }
 }
 
-fn program_path(process: HANDLE) -> Option<String> {
+pub(super) fn program_path(process: HANDLE) -> Option<String> {
     let mut buffer = [0u16; 1024];
     let mut length = buffer.len() as u32;
     let buffer_start = PWSTR(buffer.as_mut_ptr());

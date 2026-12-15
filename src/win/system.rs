@@ -153,6 +153,12 @@ impl Waker {
             log::error!("系统线程没有响应：{error}");
         }
     }
+
+    /// 过 `delay` 毫秒再叫醒，已经约好的重新计时。只能在系统线程上用。
+    fn wake_after(self, change: Change, delay: u32) {
+        // SAFETY: 是自己的窗口
+        unsafe { SetTimer(Some(HWND(self.0 as _)), change as usize, delay, None) };
+    }
 }
 
 thread_local! {
@@ -161,7 +167,9 @@ thread_local! {
 }
 
 fn mark(change: usize) {
-    CHANGES.set(CHANGES.get() | 1 << change);
+    // 别的程序也能给我们的窗口发消息，编号不一定对
+    let bit = 1u32.checked_shl(change as u32).unwrap_or(0);
+    CHANGES.set(CHANGES.get() | bit);
 }
 
 fn run(
@@ -187,10 +195,9 @@ fn run(
     network::watch(window);
     battery::watch(window);
     let mut tracker = Tracker {
+        waker,
         clock,
-        speaker: Speaker::new(waker)
-            .inspect_err(|error| log::error!("用不了音频接口：{error}"))
-            .ok(),
+        speaker: None,
         launcher: Launcher::new(waker),
         reporter: Reporter {
             events,
@@ -204,7 +211,8 @@ fn run(
     }
     loop {
         tracker.update(CHANGES.take());
-        for panel in panels.try_iter() {
+        // Explorer 卡住时会积下好几个，只有最后一个还是用户想要的：开始菜单开了又关只会让人更糊涂
+        if let Some(panel) = panels.try_iter().last() {
             panel::open(panel, window);
         }
         // 刚才查询的途中可能又有通知进来
@@ -216,7 +224,9 @@ fn run(
 }
 
 struct Tracker {
+    waker: Waker,
     clock: Clock,
+    /// 音频服务不在时为空
     speaker: Option<Speaker>,
     launcher: Launcher,
     reporter: Reporter,
@@ -233,13 +243,12 @@ impl Tracker {
         if has(&[Change::Time, Change::Minute]) {
             (status.time, status.date) = self.clock.read();
         }
-        if let Some(speaker) = &mut self.speaker
-            && (has(&[Change::Device, Change::Volume]) || minute && speaker.is_lost())
-        {
-            if has(&[Change::Device]) || speaker.is_lost() {
-                speaker.reopen();
-            }
-            status.volume = speaker.read();
+        if has(&[Change::Device]) {
+            self.speaker = None;
+        }
+        // 音频服务重启时没有通知，之后也收不到音量变化了，所以每分钟顺便读一次
+        if has(&[Change::Device, Change::Volume, Change::Minute]) {
+            status.volume = self.volume();
         }
         // 信号强弱没有通知可用，见 network::signal
         let wireless = matches!(status.network, Network::Wifi(_));
@@ -254,9 +263,20 @@ impl Tracker {
         if has(&[Change::Explorer]) || minute && self.launcher.is_lost() {
             self.launcher.reconnect();
         }
-        if has(&[Change::StartMenu, Change::Explorer]) {
-            self.reporter.report_start_menu(self.launcher.is_open());
+        self.reporter.report_start_menu(self.launcher.is_open());
+    }
+
+    fn volume(&mut self) -> Option<Volume> {
+        let volume = self.speaker.as_ref().and_then(Speaker::read);
+        if volume.is_some() {
+            return volume;
         }
+        // 没有播放设备，或者音频服务重启过：那样旧的对象全都不管用了，连同设备通知一起重来
+        self.speaker = None;
+        self.speaker = Speaker::new(self.waker)
+            .inspect_err(|error| log::debug!("用不了音频接口：{error}"))
+            .ok();
+        self.speaker.as_ref()?.read()
     }
 }
 
@@ -295,12 +315,11 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         CHANGED if wparam.0 == Change::Network as usize => {
-            // SAFETY: 是自己的窗口；定时器已经在走就重新计时
-            unsafe { SetTimer(Some(window), wparam.0, SETTLE, None) };
+            Waker(window.0 as isize).wake_after(Change::Network, SETTLE);
         }
         CHANGED => mark(wparam.0),
         WM_TIMER => {
-            // SAFETY: 是上面那个定时器
+            // SAFETY: 是 `wake_after` 的定时器
             let _ = unsafe { KillTimer(Some(window), wparam.0) };
             mark(wparam.0);
         }
@@ -321,6 +340,14 @@ extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 编号不对的变化不理会() {
+        for change in [32, 64, usize::MAX, Change::Volume as usize] {
+            mark(change);
+        }
+        assert_eq!(CHANGES.take(), 1 << Change::Volume as u32);
+    }
 
     #[test]
     fn 没变化不发() {

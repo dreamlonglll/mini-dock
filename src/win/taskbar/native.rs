@@ -1,8 +1,9 @@
 //! 原生任务栏本身：查和改自动隐藏、显隐、恢复，以及原始状态的落盘。主进程和守护进程共用。
 
 use std::{
+    io::{Error, ErrorKind},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -24,9 +25,11 @@ const PRIMARY: PCWSTR = w!("Shell_TrayWnd");
 /// 副屏上的任务栏，每块屏幕一个
 const SECONDARY: PCWSTR = w!("Shell_SecondaryTrayWnd");
 
-/// 恢复时一次最多试多久：30 次，每次间隔 [`PAUSE`]
+/// 没做成的事一次最多试多久：30 次，每次间隔 [`PAUSE`]
 const TRIES: u32 = 30;
 const PAUSE: Duration = Duration::from_millis(30);
+/// Explorer 有空时，几毫秒就答复。托盘线程替我们转话时最少等它 1 秒，所以这么快回来的一定不是没等到
+const PROMPT: Duration = Duration::from_millis(500);
 
 /// Explorer 的主任务栏窗口。托盘线程会建一个同名的窗口冒充它，别的桌面美化工具也可能这么做。
 pub fn explorer() -> Option<HWND> {
@@ -39,12 +42,14 @@ pub fn explorer() -> Option<HWND> {
     })
 }
 
-/// 是不是托盘线程的替身。从守护进程看过去，它是别的进程的窗口，但程序和我们在同一个目录里。
+/// 是不是托盘线程的替身。从守护进程看过去，它是别的进程的窗口。
 fn is_stand_in(window: HWND) -> bool {
-    let program = shell::program(window);
-    let ours = std::env::current_exe();
-    program
-        .is_some_and(|program| ours.is_ok_and(|ours| Path::new(&program).parent() == ours.parent()))
+    shell::program(window).is_some_and(|program| is_ours(&program))
+}
+
+/// 主进程和守护进程的 exe 名字不同，但在同一个目录里。
+pub fn is_ours(program: &str) -> bool {
+    std::env::current_exe().is_ok_and(|ours| Path::new(program).parent() == ours.parent())
 }
 
 /// Explorer 在各块屏幕上的任务栏。
@@ -81,12 +86,12 @@ pub fn is_taskbar(window: HWND) -> bool {
     class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
 }
 
-/// Explorer 现在有没有空理我们。卡住时 [`auto_hide`] 问不出真话，也别去打扰它。
-pub fn responds(taskbar: HWND) -> bool {
+/// Explorer 现在有没有空理我们。参数是它的窗口。
+pub fn responds(window: HWND) -> bool {
     // SAFETY: WM_NULL 没有任何作用
     let answered = unsafe {
         SendMessageTimeoutW(
-            taskbar,
+            window,
             WM_NULL,
             WPARAM(0),
             LPARAM(0),
@@ -98,21 +103,31 @@ pub fn responds(taskbar: HWND) -> bool {
     answered.0 != 0
 }
 
-/// 任务栏现在是不是自动隐藏。
-pub fn auto_hide() -> bool {
-    state() & ABS_AUTOHIDE != 0
+/// 任务栏现在是不是自动隐藏。没得到答复时为空。
+///
+/// 没开时答复可能是 0，可没得到答复也是 0：Explorer 卡住了、正在重启，或者替我们转话的托盘线程正好在收摊。所以
+/// 查到 0 时，要问之前它有空、答得够快、问完它还在，并且隔一会儿再问仍然这样，才算真的没开。
+pub fn auto_hide(taskbar: HWND) -> Option<bool> {
+    for pause in [Duration::ZERO, PAUSE] {
+        std::thread::sleep(pause);
+        if !responds(taskbar) {
+            return None;
+        }
+        let asked = Instant::now();
+        let state = send(ABM_GETSTATE, 0);
+        if state != 0 {
+            return Some(state & ABS_AUTOHIDE != 0);
+        }
+        if asked.elapsed() > PROMPT || explorer() != Some(taskbar) {
+            return None;
+        }
+    }
+    Some(false)
 }
 
+/// Explorer 收没收到不好说，要用 [`auto_hide`] 核对。
 pub fn set_auto_hide(enabled: bool) {
-    let others = state() & !ABS_AUTOHIDE;
-    send(
-        ABM_SETSTATE,
-        others | if enabled { ABS_AUTOHIDE } else { 0 },
-    );
-}
-
-fn state() -> u32 {
-    send(ABM_GETSTATE, 0)
+    send(ABM_SETSTATE, if enabled { ABS_AUTOHIDE } else { 0 });
 }
 
 /// 任务栏没有别的公开接口能改自动隐藏。托盘接管之后，这条消息先到我们的替身，由它原样转给 Explorer。
@@ -140,25 +155,26 @@ fn set_visible(window: HWND, visible: bool) {
     }
 }
 
-/// 让任务栏露出来，并把自动隐藏改回 `original`。返回是不是确实恢复了；Explorer 不在或者卡住时返回假。
+/// 让任务栏露出来，并把自动隐藏改回 `original`。返回是不是确实恢复了；Explorer 不在或者没答复时返回假。
 pub fn restore(original: bool) -> bool {
     for _ in 0..TRIES {
-        let taskbars = all();
-        // SAFETY: 只读查询
-        let shown = |window: &HWND| unsafe { IsWindowVisible(*window) }.as_bool();
-        if taskbars.is_empty() {
+        let Some(taskbar) = explorer() else {
             return false;
-        }
-        for &window in &taskbars {
+        };
+        for window in all() {
             set_visible(window, true);
         }
-        if !responds(taskbars[0]) {
+        if !responds(taskbar) {
             return false;
         }
-        if auto_hide() != original {
-            set_auto_hide(original);
-        }
-        if taskbars.iter().all(shown) && auto_hide() == original {
+        // 不先查再决定改不改：本来就是这样的话，Explorer 什么都不会做
+        set_auto_hide(original);
+        let Some(current) = auto_hide(taskbar) else {
+            return false;
+        };
+        // 副屏的任务栏尽力就好：Explorer 可能自己留着不显示的，不能一直跟它较劲
+        // SAFETY: 只读查询
+        if current == original && unsafe { IsWindowVisible(taskbar) }.as_bool() {
             return true;
         }
         std::thread::sleep(PAUSE);
@@ -181,10 +197,16 @@ impl Record {
         })
     }
 
+    /// 没有这个文件时为空。读不出来或者内容坏了，按没有自动隐藏处理：恢复错了最多是任务栏多露出来，不会找不到。
     pub fn load(&self) -> Option<bool> {
-        // 内容坏了按没有自动隐藏处理：恢复错了最多是任务栏多露出来，不会找不到
-        let text = std::fs::read(&self.path).ok()?;
-        Some(text.trim_ascii() == AUTO_HIDE.as_bytes())
+        match patiently(|| std::fs::read(&self.path)) {
+            Ok(text) => Some(text.trim_ascii() == AUTO_HIDE.as_bytes()),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => {
+                log::error!("读取 {} 失败：{error}", self.path.display());
+                Some(false)
+            }
+        }
     }
 
     pub fn save(&self, original: bool) -> Result<()> {
@@ -192,12 +214,23 @@ impl Record {
     }
 
     pub fn clear(&self) {
-        if let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
+        if let Err(error) = patiently(|| std::fs::remove_file(&self.path))
+            && error.kind() != ErrorKind::NotFound
         {
             log::error!("删除 {} 失败：{error}", self.path.display());
         }
     }
+}
+
+/// 杀毒软件扫描时会把文件占住一小会儿，所以读写失败要多试几次。
+fn patiently<T>(attempt: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+    for _ in 1..TRIES {
+        match attempt() {
+            Err(error) if error.kind() != ErrorKind::NotFound => std::thread::sleep(PAUSE),
+            done => return done,
+        }
+    }
+    attempt()
 }
 
 /// 用户自己要不要自动隐藏。`recorded` 是之前记下的，`current` 是现在的状态。
@@ -209,6 +242,8 @@ pub fn original(recorded: Option<bool>, current: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     use super::*;
 
     #[test]
@@ -241,5 +276,33 @@ mod tests {
         record.clear();
         assert_eq!(record.load(), None);
         record.clear();
+    }
+
+    #[test]
+    fn 原始状态的文件被占着() {
+        let name = format!("mini-dock-taskbar-locked-{}.txt", std::process::id());
+        let record = Record {
+            path: std::env::temp_dir().join(name),
+        };
+        record.save(true).unwrap();
+        let lock = || {
+            let mut options = std::fs::File::options();
+            options.read(true).share_mode(0).open(&record.path).unwrap()
+        };
+        // 一会儿就放开：等得到
+        let held = lock();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(PAUSE * 4);
+                drop(held);
+            });
+            assert_eq!(record.load(), Some(true));
+        });
+        // 一直占着：文件在，就不能当成没有
+        let held = lock();
+        assert_eq!(record.load(), Some(false));
+        drop(held);
+        record.clear();
+        assert_eq!(record.load(), None);
     }
 }

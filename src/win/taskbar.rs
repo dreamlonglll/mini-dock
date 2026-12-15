@@ -29,7 +29,7 @@ use super::listen;
 use guard::Guard;
 use native::Record;
 
-pub use native::{explorer, process};
+pub use native::{explorer, process, responds};
 
 /// 要不要藏，wParam 是真假
 const SET_HIDDEN: u32 = WM_APP + 1;
@@ -208,16 +208,16 @@ impl Keeper {
         let Some(taskbar) = native::explorer() else {
             return Ok(());
         };
-        if !native::responds(taskbar) {
+        // 等守护进程起来的时候照样收消息，可能又说不要藏了，那就从头再看
+        if !self.guard.ensure()? || AGAIN.get() {
+            return Ok(());
+        }
+        let Some(auto_hide) = native::auto_hide(taskbar) else {
             retry_later();
             return Ok(());
-        }
-        if !self.guard.ensure()? {
-            return Ok(());
-        }
+        };
         // 上次没来得及恢复的话，文件里是当时存下的。要等上一个守护进程走了再看：它恢复完会删掉
         let recorded = self.original.or_else(|| self.record.load());
-        let auto_hide = native::auto_hide();
         let original = native::original(recorded, auto_hide);
         if recorded != Some(original) {
             self.record.save(original)?;
@@ -227,9 +227,13 @@ impl Keeper {
         self.watch(native::process(taskbar));
         if !auto_hide && !self.refused {
             native::set_auto_hide(true);
-            if !native::auto_hide() {
-                log::error!("打不开任务栏的自动隐藏，它占的地方让不出来");
-                self.refused = true;
+            match native::auto_hide(taskbar) {
+                Some(true) => {}
+                Some(false) => {
+                    log::error!("打不开任务栏的自动隐藏，它占的地方让不出来");
+                    self.refused = true;
+                }
+                None => retry_later(),
             }
         }
         for window in native::all() {
@@ -244,6 +248,7 @@ impl Keeper {
         let Some(original) = self.original.or_else(|| self.record.load()) else {
             return;
         };
+        // Explorer 不在就等它起来后的广播
         if native::explorer().is_none() {
             return;
         }
