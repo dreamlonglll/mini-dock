@@ -1,11 +1,14 @@
 //! 守护进程：主进程一没，不管是怎么没的，就把任务栏恢复。和主进程是同一个 exe，靠命令行参数区分，不加载界面。
 //!
-//! 它不能是主进程的子进程：任务管理器的“结束进程树”会连它一起杀掉。所以主进程先起一个中间进程，由它起真正的
-//! 守护进程，再用退出码把进程号带回来。
+//! 要防着有人把它和主进程一起杀掉，那样就没人恢复了：
+//! - 不能是主进程的子进程，否则“结束进程树”会带上它。所以主进程先起一个中间进程，由它起真正的守护进程，再用
+//!   退出码把进程号带回来。
+//! - 不能和主进程同名，否则按名字结束程序会带上它。见 [`alias`]。
 
 use std::{
     os::windows::process::CommandExt as _,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -117,7 +120,7 @@ fn spawn() -> Result<HANDLE> {
     // SAFETY: 当前进程的伪句柄一直有效
     let born = born(unsafe { GetCurrentProcess() }).context("查不到自己的创建时间")?;
     let target = [std::process::id().to_string(), born.to_string()];
-    let launched = detached(LAUNCH, &target)?.wait()?;
+    let launched = detached(&std::env::current_exe()?, LAUNCH, &target)?.wait()?;
     let process = launched.code().unwrap_or_default() as u32;
     ensure!(process != 0, "守护进程没有起来");
     // SAFETY: 句柄由 Guard 收着
@@ -126,9 +129,24 @@ fn spawn() -> Result<HANDLE> {
     handle.context("守护进程一起来就没了")
 }
 
-fn detached(role: &str, target: &[String]) -> std::io::Result<std::process::Child> {
+/// 给自己的 exe 另起一个名字。用硬链接而不是拷贝，版本不会对不上；建不了（比如目录不让写）就还用原来的名字。
+fn alias() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let alias = exe.with_file_name("mini-dock-guard.exe");
+    // 上次留下的可能是旧版本
+    let _ = std::fs::remove_file(&alias);
+    match std::fs::hard_link(&exe, &alias) {
+        Ok(()) => Ok(alias),
+        Err(error) => {
+            log::warn!("守护进程只能和主进程同名：{error}");
+            Ok(exe)
+        }
+    }
+}
+
+fn detached(exe: &Path, role: &str, target: &[String]) -> std::io::Result<Child> {
     let start = |flags: u32| {
-        Command::new(std::env::current_exe()?)
+        Command::new(exe)
             .arg(role)
             .args(target)
             .stdin(Stdio::null())
@@ -172,7 +190,7 @@ impl Role {
 
     pub fn run(self) -> Result<()> {
         if self.launch {
-            let guard = detached(GUARD, &self.target)?;
+            let guard = detached(&alias()?, GUARD, &self.target)?;
             std::process::exit(guard.id() as i32);
         }
         let [process, born] = &self.target;

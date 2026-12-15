@@ -115,7 +115,7 @@ thread_local! {
 
 struct Keeper {
     record: Record,
-    /// 用户原来有没有开自动隐藏，和 `record` 里存的一致。为空说明任务栏现在不归我们管
+    /// 用户原来有没有开自动隐藏，和 `record` 里存的一致。还没接手时为空
     original: Option<bool>,
     guard: Guard,
     /// 盯着 Explorer 有没有把窗口显示出来
@@ -134,21 +134,22 @@ fn run(ready: &Sender<Result<isize>>) {
     loop {
         let guard = KEEPER.with_borrow(|keeper| keeper.as_ref().and_then(|k| k.guard.handle()));
         if listen::wait(guard, INFINITE) {
-            let lost = KEEPER.with_borrow_mut(|keeper| keeper.as_mut().map(|k| k.guard.signaled()));
-            if let Some(Err(error)) = lost {
-                give_up(&error);
-            }
+            KEEPER.with_borrow_mut(|keeper| {
+                if let Some(keeper) = keeper
+                    && let Err(error) = keeper.on_guard()
+                {
+                    give_up(&error);
+                }
+            });
             settle();
         }
     }
 }
 
 fn start(ready: &Sender<Result<isize>>) -> Result<()> {
-    let record = Record::open()?;
     KEEPER.set(Some(Keeper {
-        // 上次没来得及恢复的话，这里就是当时存下的
-        original: record.load(),
-        record,
+        record: Record::open()?,
+        original: None,
         guard: Guard::new()?,
         hook: HWINEVENTHOOK::default(),
         explorer: 0,
@@ -219,13 +220,15 @@ impl Keeper {
         if !self.guard.ensure()? {
             return Ok(());
         }
+        // 上次没来得及恢复的话，文件里是当时存下的。要等上一个守护进程走了再看：它恢复完会删掉
+        let recorded = self.original.or_else(|| self.record.load());
         let auto_hide = native::auto_hide();
-        let original = native::original(self.original, auto_hide);
-        if self.original != Some(original) {
+        let original = native::original(recorded, auto_hide);
+        if recorded != Some(original) {
             self.record.save(original)?;
-            self.original = Some(original);
-            log::info!("接手任务栏，用户原来的自动隐藏={original}");
+            log::info!("用户原来的自动隐藏={original}");
         }
+        self.original = Some(original);
         self.watch(native::process(taskbar));
         if !auto_hide && !self.refused {
             native::set_auto_hide(true);
@@ -243,7 +246,7 @@ impl Keeper {
     fn restore(&mut self) {
         self.refused = false;
         self.watch(0);
-        let Some(original) = self.original else {
+        let Some(original) = self.original.or_else(|| self.record.load()) else {
             return;
         };
         if native::explorer().is_none() {
@@ -257,6 +260,15 @@ impl Keeper {
             log::warn!("任务栏还没恢复好，稍后再试");
             retry_later();
         }
+    }
+
+    /// 守护进程有动静了。
+    fn on_guard(&mut self) -> Result<()> {
+        if self.original.is_some() {
+            // 没有守护进程的时候不能让任务栏藏着：有人按名字一起结束两个进程的话，我们随后就没了
+            self.restore();
+        }
+        self.guard.signaled()
     }
 
     /// 盯住这个 Explorer，0 表示不盯。开始菜单、通知、屏幕变化都会让它把任务栏重新显示出来。
