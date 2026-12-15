@@ -156,11 +156,6 @@ fn start(ready: &Sender<Result<isize>>) -> Result<()> {
         refused: false,
     }));
     let window = listen::window(w!("MiniDockTaskbar"), Some(window_proc))?;
-    // 以管理员身份运行时，默认收不到 Explorer 发来的消息
-    // SAFETY: 是自己的窗口
-    let _ = unsafe {
-        ChangeWindowMessageFilterEx(window, super::taskbar_created(), MSGFLT_ALLOW, None)
-    };
     let _ = ready.send(Ok(window.0 as isize));
     Ok(())
 }

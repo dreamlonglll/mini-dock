@@ -19,8 +19,8 @@ use super::{Change, Waker};
 
 pub struct Launcher {
     waker: Waker,
-    /// 连着 Explorer，它重启后要重新连
-    source: Option<IAppVisibility>,
+    /// 连着 Explorer，它重启后要重新连。后一个是订阅的编号
+    source: Option<(IAppVisibility, u32)>,
     /// 由系统的通知更新
     open: Arc<AtomicBool>,
 }
@@ -41,15 +41,19 @@ impl Launcher {
     }
 
     pub fn reconnect(&mut self) {
-        let connect = || -> Result<IAppVisibility> {
+        if let Some((source, subscription)) = self.source.take() {
+            // SAFETY: 编号是它自己给的
+            let _ = unsafe { source.Unadvise(subscription) };
+        }
+        let connect = || -> Result<(IAppVisibility, u32)> {
             let listener: IAppVisibilityEvents = Listener(self.waker, self.open.clone()).into();
             // SAFETY: 标准的 COM 调用，本线程已初始化 COM；回调对象由系统那边持有引用
             unsafe {
                 let source: IAppVisibility = CoCreateInstance(&AppVisibility, None, CLSCTX_ALL)?;
-                source.Advise(&listener)?;
+                let subscription = source.Advise(&listener)?;
                 let open = source.IsLauncherVisible()?.as_bool();
                 self.open.store(open, Ordering::Relaxed);
-                Ok(source)
+                Ok((source, subscription))
             }
         };
         self.source = connect()

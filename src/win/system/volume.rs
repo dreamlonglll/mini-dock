@@ -17,7 +17,9 @@ use super::{Change, Volume, Waker};
 
 pub struct Speaker {
     devices: IMMDeviceEnumerator,
-    listener: IAudioEndpointVolumeCallback,
+    /// 系统不一定替我们留着回调对象，自己拿住
+    _switched: IMMNotificationClient,
+    changed: IAudioEndpointVolumeCallback,
     /// 当前的默认播放设备，没有就为空
     endpoint: Option<IAudioEndpointVolume>,
 }
@@ -25,7 +27,7 @@ pub struct Speaker {
 impl Speaker {
     pub fn new(waker: Waker) -> Result<Self> {
         let switched: IMMNotificationClient = Listener(waker).into();
-        // SAFETY: 标准的 COM 调用，本线程已初始化 COM；回调对象由系统那边持有引用，一直有效
+        // SAFETY: 标准的 COM 调用，本线程已初始化 COM；回调对象和 Speaker 一样长命
         let devices: IMMDeviceEnumerator = unsafe {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -34,7 +36,8 @@ impl Speaker {
         };
         Ok(Self {
             devices,
-            listener: Listener(waker).into(),
+            _switched: switched,
+            changed: Listener(waker).into(),
             endpoint: None,
         })
     }
@@ -49,12 +52,12 @@ impl Speaker {
         // SAFETY: 标准的 COM 调用
         unsafe {
             if let Some(old) = self.endpoint.take() {
-                let _ = old.UnregisterControlChangeNotify(&self.listener);
+                let _ = old.UnregisterControlChangeNotify(&self.changed);
             }
             let open = || -> Result<IAudioEndpointVolume> {
                 let device = self.devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
                 let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-                endpoint.RegisterControlChangeNotify(&self.listener)?;
+                endpoint.RegisterControlChangeNotify(&self.changed)?;
                 Ok(endpoint)
             };
             self.endpoint = open()
