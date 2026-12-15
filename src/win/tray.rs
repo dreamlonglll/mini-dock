@@ -74,6 +74,10 @@ pub struct Tray {
 impl Tray {
     /// 开始接管。之后图标有变化就发 [`Event::Tray`]，角标和请求注意有变化就发 [`Event::Marks`]，
     /// 都是完整的一份。
+    ///
+    /// 之后按类名找任务栏窗口，找到的是我们的替身，真的用 [`explorer`](super::taskbar::explorer) 找。本进程
+    /// 调 `SHAppBarMessage` 也会绕到替身这里，其中查位置和摆放位置的几种（2、3、5）拿不到结果：它们靠一块
+    /// 共享内存传结果，同一进程里那只是个指针，Explorer 打不开。
     pub fn start(events: Sender<Event>) -> Result<Self> {
         let (inputs, inbox) = flume::unbounded();
         let (ready, started) = flume::bounded(1);

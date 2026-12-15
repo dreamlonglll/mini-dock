@@ -20,7 +20,10 @@ use windows::{
         System::{
             DataExchange::COPYDATASTRUCT,
             LibraryLoader::GetModuleHandleW,
-            Threading::{GetCurrentThreadId, INFINITE},
+            Threading::{
+                GetCurrentThread, GetCurrentThreadId, INFINITE, SetThreadPriority,
+                THREAD_PRIORITY_ABOVE_NORMAL,
+            },
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
@@ -110,6 +113,9 @@ struct Host {
 
 /// 线程的主体。窗口建好之后才从 `ready` 报告，失败也从那里说。
 pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u32>>) {
+    // 所有程序都同步等这个线程，机器忙的时候也得尽快答复。Explorer 的任务栏线程同样调高了一级
+    // SAFETY: 只影响当前线程
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let store = Store::open()
         .inspect_err(|error| log::warn!("读不到托盘图标的设置：{error}"))
         .ok();
@@ -469,30 +475,30 @@ extern "system" fn band_proc(
 }
 
 fn on_copy_data(sender: WPARAM, lparam: LPARAM) -> LRESULT {
-    // SAFETY: 系统保证 lparam 指向一份有效的 COPYDATASTRUCT，其中的长度和指针相符
-    let (kind, data) = unsafe {
+    // SAFETY: 系统保证 lparam 指向一份有效的 COPYDATASTRUCT，其中的长度和指针相符，到我们答复为止
+    let (kind, data): (_, &[u8]) = unsafe {
         let Some(copied) = (lparam.0 as *const COPYDATASTRUCT).as_ref() else {
             return LRESULT(0);
         };
         let data = if copied.lpData.is_null() {
-            Vec::new()
+            &[]
         } else {
-            std::slice::from_raw_parts(copied.lpData.cast(), copied.cbData as usize).to_vec()
+            std::slice::from_raw_parts(copied.lpData.cast(), copied.cbData as usize)
         };
         (copied.dwData, data)
     };
     match kind {
-        wire::NOTIFY => LRESULT(on_notify(sender, data) as isize),
-        wire::LOCATE if let Some(answer) = on_locate(&data) => answer,
+        wire::NOTIFY => LRESULT(on_notify(Parcel::new(sender, data.to_vec())) as isize),
+        wire::LOCATE if let Some(answer) = on_locate(data) => answer,
         // 停靠栏（AppBar）等，都归 Explorer 管
         _ => relay::pass(taskbar::explorer(), WM_COPYDATA, sender, lparam),
     }
 }
 
 /// `Shell_NotifyIcon`。返回收没收，程序会当作函数的返回值。
-fn on_notify(sender: WPARAM, data: Vec<u8>) -> bool {
-    let Some(notify) = Notify::parse(&data) else {
-        return relay::relay(&Parcel::new(sender, data)) == Some(true);
+fn on_notify(mut parcel: Parcel) -> bool {
+    let Some(notify) = Notify::parse(parcel.data()) else {
+        return relay::relay(&parcel) == Some(true);
     };
     let name = notify.name;
     let known = with(|host| host.area.contains(&name));
@@ -503,7 +509,6 @@ fn on_notify(sender: WPARAM, data: Vec<u8>) -> bool {
     }
     // 程序一拿到答复就可能销毁图标，先取出来
     let image = notify.icon.and_then(icons::from_handle);
-    let mut parcel = Parcel::new(sender, data);
     let built_in = area::is_built_in(&name);
     if is_explorer(name.owner) {
         // Explorer 自己的图标。它等我们答复时不处理别的消息，转回去就互相卡住了，所以先答复再转
@@ -525,21 +530,14 @@ fn on_notify(sender: WPARAM, data: Vec<u8>) -> bool {
     // SAFETY: 只读查询
     let exists = unsafe { IsWindow(Some(name.owner)) }.as_bool();
     let changed = with(|host| match notify.action {
-        NIM_ADD => {
-            let accepted = accepted.unwrap_or(exists);
+        NIM_MODIFY if known => host.area.modify(&notify, image),
+        // 有的程序不理会 `TaskbarCreated`，第一次见到它就是在更新图标
+        NIM_ADD | NIM_MODIFY => {
+            let accepted = accepted.unwrap_or(notify.action == NIM_ADD && exists);
             if accepted {
                 host.area.add(&notify, image);
             }
             accepted
-        }
-        NIM_MODIFY => {
-            let known = host.area.modify(&notify, image.clone());
-            // 有的程序不理会 `TaskbarCreated`，第一次见到它就是在更新图标
-            let newcomer = !known && accepted == Some(true) && exists;
-            if newcomer {
-                host.area.add(&notify, image);
-            }
-            known || newcomer
         }
         NIM_DELETE => host.area.remove(&name),
         NIM_SETVERSION => host.area.set_version(&name, notify.version),

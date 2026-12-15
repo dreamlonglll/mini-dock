@@ -44,6 +44,10 @@ impl Parcel {
         }
     }
 
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     /// 换一种操作，其余照旧。
     pub fn with_action(&self, action: NOTIFY_ICON_MESSAGE) -> Self {
         let mut data = self.data.clone();
