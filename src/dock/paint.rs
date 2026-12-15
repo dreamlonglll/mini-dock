@@ -34,6 +34,26 @@ impl Palette {
         }
     }
 
+    /// 浮在 dock 上面的东西用的颜色。
+    pub fn sheet(&self) -> Sheet {
+        let black = gpui::black();
+        if self.dark {
+            Sheet {
+                ink: white().opacity(0.95),
+                paper: hsla(0.0, 0.0, 0.16, 0.97),
+                edge: white().opacity(0.12),
+                shade: black.opacity(0.45),
+            }
+        } else {
+            Sheet {
+                ink: black.opacity(0.88),
+                paper: hsla(0.0, 0.0, 0.985, 0.97),
+                edge: black.opacity(0.1),
+                shade: black.opacity(0.22),
+            }
+        }
+    }
+
     /// 请求注意的底色，和 Windows 任务栏一样用橙色。
     pub fn alert(&self) -> Hsla {
         if self.dark {
@@ -42,6 +62,14 @@ impl Palette {
             hsla(27.0 / 360.0, 1.0, 0.52, 0.72)
         }
     }
+}
+
+/// 提示气泡和右键菜单：文字、底、细边和投影的颜色。
+pub struct Sheet {
+    pub ink: Hsla,
+    pub paper: Hsla,
+    pub edge: Hsla,
+    pub shade: Hsla,
 }
 
 pub fn fill(bounds: Bounds<Pixels>, radius: f32, color: Hsla, window: &mut Window) {

@@ -30,7 +30,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_NOACTIVATE,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_TOOLWINDOW,
         },
     },
     core::{
@@ -241,7 +241,7 @@ fn visible_windows() -> Vec<(isize, RECT)> {
     windows
 }
 
-/// 设置窗口是正常窗口，不算在内。
+/// 右键菜单也算，设置窗口是正常窗口，不算。
 fn is_dock(window: HWND) -> bool {
     let mut process = 0;
     // SAFETY: 只读查询
@@ -249,7 +249,7 @@ fn is_dock(window: HWND) -> bool {
         GetWindowThreadProcessId(window, Some(&mut process));
         process == GetCurrentProcessId()
             && WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32)
-                .contains(WS_EX_NOACTIVATE)
+                .contains(WS_EX_TOOLWINDOW)
     }
 }
 

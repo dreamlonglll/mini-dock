@@ -204,13 +204,13 @@ fn rings(scale: f32, line: f32) -> Vec<(f32, f32)> {
 /// 放大时玻璃每帧都在变宽，取景范围按这么多物理像素取整，不用每帧重建贴图
 const STEP: f32 = 128.0;
 
-/// 玻璃的一条边占着 `start..end`，要处理背景的哪一段。四周多留一点给模糊用；只处理这一块而不是
-/// 整个窗口，显卡的负担小得多。
-fn region(start: f32, end: f32, step: f32, limit: f32) -> (f32, f32) {
+/// 玻璃左右占着 `start..end`，要处理背景的哪一段。两边多留一点给模糊用；只处理这一块而不是整个窗口，
+/// 显卡的负担小得多。
+fn region(start: f32, end: f32, limit: f32) -> (f32, f32) {
     const MARGIN: f32 = 16.0;
     (
-        (((start - MARGIN) / step).floor() * step).max(0.0),
-        (((end + MARGIN) / step).ceil() * step).min(limit),
+        (((start - MARGIN) / STEP).floor() * STEP).max(0.0),
+        (((end + MARGIN) / STEP).ceil() * STEP).min(limit),
     )
 }
 
@@ -260,7 +260,7 @@ struct Lens {
     bands: Vec<Band>,
     visual: ContainerVisual,
     frame: Cell<RECT>,
-    region: Cell<Option<[f32; 4]>>,
+    region: Cell<Option<[f32; 3]>>,
 }
 
 struct Band {
@@ -544,20 +544,20 @@ impl Lens {
             })?;
             self.live.capture(frame)?;
         }
-        let (left, right) = region(origin.X, origin.X + width, STEP, frame_width);
-        let (top, bottom) = region(origin.Y, origin.Y + height, 1.0, frame_height);
-        let region = Some([left, top, right, bottom]);
+        let (left, right) = region(origin.X, origin.X + width, frame_width);
+        // 上下取整个窗口：本来就高不了多少，dock 滑出屏幕的途中也不用换范围
+        let region = Some([left, right, frame_height]);
         if self.region.replace(region) != region {
             let size = Vector2 {
                 X: right - left,
-                Y: bottom - top,
+                Y: frame_height,
             };
-            self.raw.SetSourceOffset(Vector2 { X: left, Y: top })?;
+            self.raw.SetSourceOffset(Vector2 { X: left, Y: 0.0 })?;
             self.raw.SetSourceSize(size)?;
             self.toned.SetSize(size)?;
             self.cooked.SetSourceSize(size)?;
         }
-        let origin = at(origin.X - left, origin.Y - top);
+        let origin = at(origin.X - left, origin.Y);
         for band in &self.bands {
             band.place(origin, width, height, radius)?;
         }
@@ -959,10 +959,10 @@ mod tests {
 
     #[test]
     fn 取景范围罩住玻璃且不超出窗口() {
-        assert_eq!(region(904.0, 1016.0, STEP, 1920.0), (768.0, 1152.0));
+        assert_eq!(region(904.0, 1016.0, 1920.0), (768.0, 1152.0));
         // 小幅变宽不换范围
-        assert_eq!(region(890.0, 1030.0, STEP, 1920.0), (768.0, 1152.0));
-        assert_eq!(region(10.0, 1900.0, STEP, 1920.0), (0.0, 1920.0));
+        assert_eq!(region(890.0, 1030.0, 1920.0), (768.0, 1152.0));
+        assert_eq!(region(10.0, 1900.0, 1920.0), (0.0, 1920.0));
     }
 
     #[test]

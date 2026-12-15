@@ -1,4 +1,4 @@
-//! Shell 线程：枚举窗口、跟踪前台和全屏、提取图标、切换窗口、弹右键菜单。
+//! Shell 线程：枚举窗口、跟踪前台和全屏、提取图标、切换窗口。
 //!
 //! 全部由 WinEvent 驱动，没有轮询。耗时的 Shell/COM 调用都留在这个线程，不会卡住动画。
 
@@ -14,9 +14,7 @@ use gpui::RenderImage;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromPoint, MonitorFromWindow,
-        },
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromWindow},
         Storage::{
             EnhancedStorage::PKEY_AppUserModel_ID, Packaging::Appx::GetApplicationUserModelId,
         },
@@ -66,6 +64,10 @@ pub enum Event {
     StartMenu(bool),
     /// 窗口层的状态变了（鼠标离开、系统外观改变），需要重画
     Redraw,
+    /// 刚启动时等第一批图标等够了，不再等
+    Waited,
+    /// 有的 dock 滑出了屏幕，或者等得太久，该藏窗口了
+    Sunk,
     /// 屏幕或工作区变了，需要重新摆放
     Relayout,
     /// Windows 的“动画效果”开关变了
@@ -79,6 +81,11 @@ pub enum Event {
         apps: Vec<String>,
         moved: String,
     },
+    /// 在 dock 上按了鼠标，开着的右键菜单该收起来
+    Pressed,
+    /// 在屏幕上这个位置（物理像素）弹出右键菜单
+    OpenMenu(POINT),
+    MenuClosed,
     /// 打开设置窗口，放在这块屏幕上（HMONITOR）
     OpenSettings(isize),
     Quit,
@@ -105,8 +112,7 @@ pub struct App {
 const REFRESH: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
 const MINIMIZE: u32 = WM_APP + 3;
-const MENU: u32 = WM_APP + 4;
-const BACKDROP: u32 = WM_APP + 5;
+const BACKDROP: u32 = WM_APP + 4;
 
 /// 合并一串窗口事件的等待时间（毫秒）
 const DEBOUNCE: u32 = 60;
@@ -151,10 +157,6 @@ impl Shell {
 
     pub fn minimize(&self, window: isize) {
         self.post(MINIMIZE, window);
-    }
-
-    pub fn show_menu(&self) {
-        self.post(MENU, 0);
     }
 
     fn post(&self, message: u32, window: isize) {
@@ -224,17 +226,6 @@ fn run(events: Sender<Event>, icon_sizes: Arc<Mutex<Vec<u32>>>, ready: Sender<u3
                 MINIMIZE if message.hwnd.is_invalid() => {
                     let _ = ShowWindowAsync(window, SW_MINIMIZE);
                 }
-                MENU if message.hwnd.is_invalid() => match show_menu() {
-                    Ok(MENU_SETTINGS) => with_worker(|worker| {
-                        let mut cursor = Default::default();
-                        let _ = GetCursorPos(&mut cursor);
-                        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-                        worker.send(Event::OpenSettings(monitor.0 as isize));
-                    }),
-                    Ok(MENU_QUIT) => with_worker(|worker| worker.send(Event::Quit)),
-                    Ok(_) => {}
-                    Err(error) => log::error!("弹出菜单失败：{error}"),
-                },
                 _ => {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -412,7 +403,7 @@ impl Worker {
     }
 }
 
-/// 右键菜单的临时所有者：它到前台只是一瞬间，不算前台变化。设置窗口是正常窗口，要算。
+/// 右键菜单：它到前台只是暂时的，关掉就还回去，不算前台变化。设置窗口是正常窗口，要算。
 fn is_own_popup(window: HWND) -> bool {
     let mut process = 0;
     // SAFETY: 只读查询
@@ -668,54 +659,6 @@ fn activate(window: HWND) {
         if !accepted {
             log::warn!("系统拒绝把窗口 {:?} 切到前台", window.0);
         }
-    }
-}
-
-const MENU_SETTINGS: i32 = 1;
-const MENU_QUIT: i32 = 2;
-
-/// 在光标处弹出菜单，返回选中的编号，没选返回 0。
-fn show_menu() -> windows::core::Result<i32> {
-    // SAFETY: 临时窗口和菜单都在本函数内创建并销毁
-    unsafe {
-        let menu = CreatePopupMenu()?;
-        AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("设置…"))?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, w!("退出 mini-dock"))?;
-        // 菜单要有一个前台的所有者，否则点别处不会关闭
-        let owner = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            None,
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        let previous = GetForegroundWindow();
-        let _ = SetForegroundWindow(owner);
-        let mut cursor = Default::default();
-        let _ = GetCursorPos(&mut cursor);
-        let choice = TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN).0,
-            cursor.x,
-            cursor.y,
-            owner,
-            None,
-        );
-        // 没点到别的窗口就把前台还回去
-        if GetForegroundWindow() == owner {
-            let _ = SetForegroundWindow(previous);
-        }
-        let _ = DestroyWindow(owner);
-        let _ = DestroyMenu(menu);
-        Ok(choice.0)
     }
 }
 

@@ -5,6 +5,7 @@ pub mod icons;
 mod listen;
 mod live;
 pub mod monitor;
+pub mod popup;
 pub mod shell;
 pub mod surface;
 pub mod system;

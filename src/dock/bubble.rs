@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, BoxShadow, ContentMask, FontWeight, Hsla, Task, TextAlign, TextRun, TruncateFrom,
-    Window, WrappedLine, hsla, point, px, size, white,
+    Window, WrappedLine, point, px, size,
 };
 
-use super::paint::{self, Palette};
+use super::paint::{self, Palette, Sheet};
 use crate::motion::{self, Spring, Tick};
 
 /// 停多久才出现，和 Windows 默认的悬停时间一样
@@ -109,21 +109,12 @@ impl Bubble {
         if shown <= 0.0 || self.text.is_empty() {
             return;
         }
-        let (ink, paper, edge, shade) = if palette.dark {
-            (
-                white().opacity(0.95),
-                hsla(0.0, 0.0, 0.16, 0.97),
-                white().opacity(0.12),
-                0.45,
-            )
-        } else {
-            (
-                gpui::black().opacity(0.88),
-                hsla(0.0, 0.0, 0.985, 0.97),
-                gpui::black().opacity(0.1),
-                0.22,
-            )
-        };
+        let Sheet {
+            ink,
+            paper,
+            edge,
+            shade,
+        } = palette.sheet();
         let lines = self.shape(ink.opacity(shown), window);
         let width = lines.iter().map(|line| f32::from(line.width()));
         let width = width.fold(0.0, f32::max).ceil() + INSET.0 * 2.0;
@@ -137,7 +128,7 @@ impl Bubble {
         let top = bar - GAP - height + RISE * (1.0 - shown);
         let bounds = Bounds::new(point(px(left), px(top)), size(px(width), px(height)));
         let shadow = BoxShadow {
-            color: gpui::black().opacity(shade * shown),
+            color: shade.opacity(shown),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(8.0),
             spread_radius: px(0.0),

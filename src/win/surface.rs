@@ -16,6 +16,7 @@ use std::{
 };
 
 use flume::Sender;
+use gpui::{Pixels, Point, WindowBackgroundAppearance, WindowKind, WindowOptions};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -46,6 +47,8 @@ use super::{
 use crate::config::Backdrop;
 
 const PLATE_CLASS: PCWSTR = w!("MiniDockPlate");
+/// 投影往外伸多远，逻辑像素。dock 滑出屏幕时要多走这么多，投影才不会留在外面
+pub const SHADOW: f32 = glass::SPREAD;
 /// `WM_MOUSELEAVE`，windows crate 把它放在 Controls 里且类型不同，这里直接写值
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -57,15 +60,16 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// `bar` 是底板的上沿。玻璃窗口比底板大一圈，放得下投影，但不伸出工作区底边，免得盖到系统任务栏上。
+    /// `bar` 是底板平时的上沿。两个窗口都到工作区底边为止：dock 滑出屏幕时在窗口里往下走，出了底边的部分
+    /// 自然看不见，不会画到系统任务栏或者下面那块屏幕上。
+    ///
     /// 图标层上方留给提示气泡的地方用不着玻璃：窗口越高，要处理的背景越多。
-    pub fn new(icons: RECT, bar: i32, work: RECT, scale: f32) -> Self {
+    pub fn new(icons: RECT, bar: i32, scale: f32) -> Self {
         let spread = (glass::SPREAD * scale).ceil() as i32;
         Self {
             icons,
             glass: RECT {
                 top: bar - spread,
-                bottom: (icons.bottom + spread).min(work.bottom),
                 ..icons
             },
         }
@@ -80,7 +84,6 @@ struct Shared {
     plate_rect: Cell<RECT>,
     /// 鼠标在底板上，或在底板上按下后还没松开
     hovered: Cell<bool>,
-    visible: Cell<bool>,
     /// 已经应用的材质和明暗；清空后下次渲染会重新应用
     theme: Cell<Option<(Backdrop, bool)>>,
     events: Sender<Event>,
@@ -90,6 +93,24 @@ struct Shared {
 pub struct Layers {
     glass: Glass,
     shared: Rc<Shared>,
+}
+
+/// dock 和右键菜单用的 gpui 窗口：透明、没有边框，建好先不显示，由 [`Layers`] 和
+/// [`Popup`](super::popup::Popup) 改好样式和位置再显示。
+pub fn window_options() -> WindowOptions {
+    WindowOptions {
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        // dock 从不激活，默认的失焦限帧会把动画压到 30fps
+        inactive_frame_interval: None,
+        ..Default::default()
+    }
 }
 
 /// 从 gpui 窗口取 HWND。
@@ -116,7 +137,6 @@ impl Layers {
             frame: Cell::new(frame),
             plate_rect: Cell::default(),
             hovered: Cell::new(false),
-            visible: Cell::new(false),
             theme: Cell::new(None),
             events,
         });
@@ -185,28 +205,43 @@ impl Layers {
         self.shared.hovered.get()
     }
 
-    /// 底板上从 `left` 到 `right`（图标层窗口内的逻辑坐标）的一段，在屏幕上的物理像素。
-    pub fn on_screen(&self, left: f32, right: f32, height: f32, scale: f32) -> RECT {
+    /// 图标层窗口内的 `position` 在屏幕上的物理像素。
+    pub fn to_screen(&self, position: Point<Pixels>, scale: f32) -> POINT {
         let frame = self.shared.frame.get().icons;
-        RECT {
-            left: frame.left + (left * scale).round() as i32,
-            right: frame.left + (right * scale).round() as i32,
-            top: frame.bottom - (height * scale).round() as i32,
-            bottom: frame.bottom,
+        POINT {
+            x: frame.left + (f32::from(position.x) * scale).round() as i32,
+            y: frame.top + (f32::from(position.y) * scale).round() as i32,
         }
     }
 
-    /// 让底板和玻璃贴合图标：参数是图标层窗口内的逻辑坐标。
+    /// 底板上从 `left` 到 `right`（图标层窗口内的逻辑坐标）的一段，在屏幕上的物理像素。底板高 `height`，
+    /// 下沿离窗口底边 `lift`，滑出屏幕的途中是负数。
+    pub fn on_screen(&self, left: f32, right: f32, height: f32, lift: f32, scale: f32) -> RECT {
+        let frame = self.shared.frame.get().icons;
+        let bottom = frame.bottom - (lift * scale).round() as i32;
+        RECT {
+            left: frame.left + (left * scale).round() as i32,
+            right: frame.left + (right * scale).round() as i32,
+            top: bottom - (height * scale).round() as i32,
+            bottom,
+        }
+    }
+
+    /// 让底板和玻璃贴合图标。`bar` 是 [`Self::on_screen`] 给出的整条，`radius` 是它的圆角（物理像素）。
     ///
     /// 不动图标层，可以在 gpui 渲染时调用。
-    pub fn place_plate(&self, left: f32, right: f32, height: f32, radius: f32, scale: f32) {
-        let glass = self.shared.frame.get().glass;
-        let rect = self.on_screen(left, right, height, scale);
-        let radius = (radius * scale).round() as i32;
-        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        if let Err(error) = self.glass.place(glass, rect, radius) {
+    pub fn place_plate(&self, bar: RECT, radius: i32) {
+        let Frame { icons, glass } = self.shared.frame.get();
+        if let Err(error) = self.glass.place(glass, bar, radius) {
             log::error!("摆放玻璃失败：{error}");
         }
+        // 底板看不见，但伸到下面那块屏幕上会挡住那里的鼠标
+        let rect = RECT {
+            top: bar.top.min(icons.bottom),
+            bottom: bar.bottom.min(icons.bottom),
+            ..bar
+        };
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         if self.shared.plate_rect.replace(rect) == rect {
             return;
         }
@@ -273,21 +308,26 @@ impl LayersHandle {
         }
     }
 
-    /// 显示或隐藏整个 dock（例如给全屏程序让位）。不能在 gpui 的 update 里调用。
-    pub fn set_visible(&self, visible: bool) {
-        let Some(shared) = self.0.upgrade() else {
-            return;
-        };
-        if shared.visible.replace(visible) == visible {
-            return;
+    /// 显示三层窗口。图标层在真正出现之前会先画好一帧。不能在 gpui 的 update 里调用。
+    pub fn show(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.set_visible(&[shared.glass, shared.plate.get(), shared.surface], true);
         }
-        if !visible {
+    }
+
+    /// 隐藏三层窗口，之后 gpui 不再出帧。不能在 gpui 的 update 里调用。
+    pub fn hide(&self) {
+        self.release_mouse();
+        if let Some(shared) = self.0.upgrade() {
+            shared.set_visible(&[shared.glass, shared.surface], false);
+        }
+    }
+
+    /// 还看得见，但不再接鼠标：正在滑出屏幕。不能在 gpui 的 update 里调用。
+    pub fn release_mouse(&self) {
+        if let Some(shared) = self.0.upgrade() {
             shared.left();
-        }
-        let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        for window in [shared.glass, shared.plate.get(), shared.surface] {
-            // SAFETY: 三个窗口都属于本线程
-            let _ = unsafe { ShowWindow(window, command) };
+            shared.set_visible(&[shared.plate.get()], false);
         }
     }
 }
@@ -307,6 +347,18 @@ impl Drop for Layers {
 }
 
 impl Shared {
+    fn set_visible(&self, windows: &[HWND], visible: bool) {
+        let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        for window in windows {
+            // SAFETY: 都是本线程的窗口
+            unsafe {
+                if IsWindowVisible(*window).as_bool() != visible {
+                    let _ = ShowWindow(*window, command);
+                }
+            }
+        }
+    }
+
     fn move_windows(&self) {
         let Frame { icons, glass } = self.frame.get();
         // 跨屏时第一次移动会引发 WM_DPICHANGED，gpui 随即按建议矩形改尺寸，所以图标层要再摆一次
@@ -453,7 +505,7 @@ extern "system" fn surface_proc(
     }
 }
 
-fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
+pub(super) fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
     // SAFETY: 传入的是 value 的地址和它自己的大小
     let result = unsafe {
         DwmSetWindowAttribute(
@@ -470,13 +522,13 @@ fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: T) {
 
 /// gpui 的 `Transparent` 背景会附带一层旧式 accent 渐变，在 Win11 上显示成一片染色的玻璃
 /// （zed-industries/gpui#172）。图标层的透明靠交换链自己的 alpha，不需要它。
-fn clear_accent(hwnd: HWND) {
+pub(super) fn clear_accent(hwnd: HWND) {
     const WCA_ACCENT_POLICY: u32 = 19;
     // 依次是状态、标志、颜色、动画；状态 0 是关闭
     set_composition_attribute(hwnd, WCA_ACCENT_POLICY, [0u32; 4]);
 }
 
-fn point(lparam: LPARAM) -> POINT {
+pub(super) fn point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam.0 as i16 as i32,
         y: (lparam.0 >> 16) as i16 as i32,
