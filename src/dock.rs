@@ -260,9 +260,13 @@ impl DockView {
         cx.notify();
     }
 
+    /// 有的程序一秒换几十次图标，或者不停地改提示。看得见的部分没变就不重画。
     pub fn set_tray(&mut self, icons: &[TrayIcon], cx: &mut Context<Self>) {
-        self.tail.set_icons(icons, &mut self.retired);
-        cx.notify();
+        let tip = |view: &Self| view.hot.as_ref().and_then(|target| view.tail.tip(target));
+        let before = tip(self);
+        if self.tail.set_icons(icons, &mut self.retired) || tip(self) != before {
+            cx.notify();
+        }
     }
 
     pub fn set_marks(&mut self, marks: &Marks, cx: &mut Context<Self>) {
@@ -838,6 +842,23 @@ impl DockView {
             Some(Click::Minimize(window)) => self.shell.minimize(window),
             None => {}
         }
+    }
+
+    /// 每次更新之后收拾一遍。藏着的窗口、没引起重画的更新都不会出帧，换下来的贴图只有在这里才还得回去。
+    pub fn tidy(&mut self, window: &mut Window) {
+        if self.away.value() == 1.0 && self.away.target() == 1.0 {
+            // 没人看着，来的和走的直接就位。请求注意的不动，留到 dock 回来时再闪
+            let settle = Tick {
+                dt: 0.0,
+                plays: false,
+            };
+            for item in &mut self.items {
+                item.presence.tick(motion::EXIT, 0.0, settle);
+                item.badge.tick(settle, &mut self.retired);
+            }
+            self.tail.tick(settle);
+        }
+        self.sweep(window);
     }
 
     /// 移除已经完全离开的图标，释放显存里不再用的贴图。

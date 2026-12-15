@@ -402,7 +402,11 @@ impl Docks {
     ) {
         cx.update(|cx| {
             for (monitor, window) in &self.open {
-                if let Err(error) = window.update(cx, |view, _, cx| f(monitor, view, cx)) {
+                let updated = window.update(cx, |view, window, cx| {
+                    f(monitor, view, cx);
+                    view.tidy(window);
+                });
+                if let Err(error) = updated {
                     log::error!("更新 dock 失败：{error:#}");
                 }
             }

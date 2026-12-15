@@ -116,14 +116,18 @@ impl Tail {
         }
     }
 
-    /// `icons` 已经按显示顺序排好。不再用的图放进 `retired`。
-    pub fn set_icons(&mut self, icons: &[TrayIcon], retired: &mut Vec<Arc<RenderImage>>) {
+    /// `icons` 已经按显示顺序排好。不再用的图放进 `retired`。返回看得见的部分有没有变，不含提示。
+    pub fn set_icons(&mut self, icons: &[TrayIcon], retired: &mut Vec<Arc<RenderImage>>) -> bool {
+        let before = self.lineup();
+        let unfolded = self.open.value() > 0.0 || self.open.target() > 0.0;
+        let mut redrawn = false;
         // 在“收起来”和“一直显示”之间换了边的当成两个：一边离开，另一边出现
         let same = |a: &TrayIcon, b: &TrayIcon| a.id == b.id && a.pinned == b.pinned;
         for item in &mut self.icons {
             match icons.iter().find(|icon| same(icon, &item.icon)) {
                 Some(icon) => {
                     let old = std::mem::replace(&mut item.icon, icon.clone());
+                    redrawn |= old.image != icon.image && (icon.pinned || unfolded);
                     retired.extend(old.image.filter(|image| icon.image.as_ref() != Some(image)));
                     item.presence.set_target(1.0);
                 }
@@ -162,6 +166,15 @@ impl Tail {
             self.arrow.jump(self.arrow.target());
             self.populated = !icons.is_empty();
         }
+        redrawn || self.lineup() != before
+    }
+
+    /// 有哪些图标、怎么排、在不在场。
+    fn lineup(&self) -> Vec<(u32, bool, bool)> {
+        let icons = self.icons.iter();
+        icons
+            .map(|item| (item.icon.id, item.icon.pinned, item.presence.target() > 0.5))
+            .collect()
     }
 
     pub fn set_status(&mut self, status: &Status) {
@@ -434,7 +447,11 @@ impl Tail {
                         }
                     }
                     Cell::Clock => {
-                        let scale = unit * shrink(motion::PRESSED_SCALE);
+                        // 每种字号的字形都要在显存里留一份，而且不回收，所以缩小的途中只经过几档。一档
+                        // 不到 0.2 像素，看不出来
+                        const STEPS: f32 = 5.0;
+                        let press = (press * STEPS).round() / STEPS;
+                        let scale = unit * (1.0 - (1.0 - motion::PRESSED_SCALE) * press);
                         let Status { time, date, .. } = &self.status;
                         let mut line =
                             |text: &str, size: f32, weight, offset: f32, strength: f32| {
@@ -575,6 +592,37 @@ mod tests {
         tail.toggle();
         settle(&mut tail);
         assert_eq!(seen(&tail), closed);
+    }
+
+    #[test]
+    fn 看不见的变化不重画() {
+        let picture = || {
+            let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+            Some(Arc::new(RenderImage::new([frame])))
+        };
+        let mut icons = [icon(1, true), icon(2, false)];
+        let mut retired = Vec::new();
+        let mut tail = Tail::new();
+        assert!(tail.set_icons(&icons, &mut retired));
+        assert!(!tail.set_icons(&icons, &mut retired));
+
+        // 只改提示，或者换的是收起来的图：不重画，但旧图照样交出来
+        icons[0].tip = "换了".into();
+        icons[1].image = picture();
+        assert!(!tail.set_icons(&icons, &mut retired));
+        icons[1].image = picture();
+        assert!(!tail.set_icons(&icons, &mut retired));
+        assert_eq!(retired.len(), 1);
+
+        // 一直显示的，和展开之后的
+        icons[0].image = picture();
+        assert!(tail.set_icons(&icons, &mut retired));
+        tail.toggle();
+        icons[1].image = picture();
+        assert!(tail.set_icons(&icons, &mut retired));
+        // 走了一个，又回来了
+        assert!(tail.set_icons(&icons[..1], &mut retired));
+        assert!(tail.set_icons(&icons, &mut retired));
     }
 
     #[test]
