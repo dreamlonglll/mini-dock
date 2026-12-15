@@ -1,13 +1,19 @@
 //! 通知区域里有哪些图标。
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
-        UI::{Shell::NOTIFYICON_VERSION_4, WindowsAndMessaging::HICON},
+        UI::{
+            Shell::{NIM_ADD, NOTIFYICON_VERSION_4},
+            WindowsAndMessaging::HICON,
+        },
     },
     core::GUID,
 };
@@ -31,6 +37,17 @@ pub fn is_built_in(name: &Name) -> bool {
     })
 }
 
+/// 程序登记图标时说的话，我们听全了没有。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Record {
+    #[default]
+    Complete,
+    /// 没听全，比如不知道它的回调消息，点了也没反应。要请程序重新登记一次
+    Partial,
+    /// 请过了，它还没有重新登记，也许永远不会
+    Asked,
+}
+
 #[derive(Default)]
 struct Icon {
     id: u32,
@@ -47,6 +64,10 @@ struct Icon {
     anchor: Option<RECT>,
     /// 程序删掉了它。很多程序更新图标是删掉再加回来，先留到下次 [`Area::list`]，加回来时还是同一个
     removed: bool,
+    record: Record,
+    added: Option<Instant>,
+    /// 收下了它的 Explorer 的任务栏窗口。Explorer 重启后窗口就换了，不会再认识它
+    holder: HWND,
 }
 
 impl Icon {
@@ -73,12 +94,19 @@ impl Area {
         self.find(name).is_some()
     }
 
+    /// 有这个图标，而且程序登记的内容都收到了。
+    pub fn is_complete(&self, name: &Name) -> bool {
+        let icon = self.find(name);
+        icon.is_some_and(|icon| icon.record == Record::Complete)
+    }
+
     /// 图标在屏幕上的位置，没被操作过就不知道。
     pub fn anchor(&self, name: &Name) -> Option<RECT> {
         self.find(name)?.anchor
     }
 
-    /// 放进一个新图标，`image` 是从 `notify.icon` 转出来的。之前有同名的就接着用它的编号。
+    /// 放进一个新图标，`image` 是从 `notify.icon` 转出来的。之前有同名的就接着用它的编号。`notify` 不是添加的话，
+    /// 说明添加那一次漏掉了。
     pub fn add(&mut self, notify: &Notify, image: Option<RgbaImage>) {
         let old = self
             .icons
@@ -104,6 +132,12 @@ impl Area {
             anchor: icon.anchor,
             // 像素没变的话还用原来那张
             image: icon.image.take().filter(|_| notify.icon.is_some()),
+            record: if notify.action == NIM_ADD {
+                Record::Complete
+            } else {
+                Record::Partial
+            },
+            added: Some(Instant::now()),
             ..Default::default()
         };
         self.modify(notify, image);
@@ -146,6 +180,61 @@ impl Area {
 
     pub fn remove(&mut self, name: &Name) -> bool {
         self.update(name, |icon| icon.removed = true)
+    }
+
+    /// 关于这个图标的消息有漏掉的。
+    pub fn doubt(&mut self, name: &Name) {
+        self.update(name, |icon| icon.record = Record::Partial);
+    }
+
+    /// 程序总是添加之后紧接着设版本。刚添加不久、还没有版本的，可能正好漏掉了后一半。
+    pub fn doubt_recent(&mut self, age: Duration) {
+        for icon in &mut self.icons {
+            if icon.version == 0 && icon.added.is_some_and(|added| added.elapsed() < age) {
+                icon.record = Record::Partial;
+            }
+        }
+    }
+
+    pub fn is_doubtful(&self) -> bool {
+        let mut icons = self.icons.iter().filter(|icon| !icon.removed);
+        icons.any(|icon| icon.record == Record::Partial)
+    }
+
+    /// 内容没收全的图标的主人，不重复。每个图标只给一次：不理会的程序，再请也没有用。
+    pub fn take_doubtful(&mut self) -> Vec<HWND> {
+        let mut owners = Vec::new();
+        let icons = self.icons.iter_mut().filter(|icon| !icon.removed);
+        for icon in icons.filter(|icon| icon.record == Record::Partial) {
+            icon.record = Record::Asked;
+            if !owners.contains(&icon.name.owner) {
+                owners.push(icon.name.owner);
+            }
+        }
+        owners
+    }
+
+    /// 记下图标在哪个 Explorer 那里，空的表示不知道。
+    pub fn hold(&mut self, name: &Name, holder: HWND) {
+        self.update(name, |icon| icon.holder = holder);
+    }
+
+    /// 在这个 Explorer 那里的图标，以及它们要不要标准提示。
+    pub fn held_by(&self, holder: HWND) -> Vec<(Name, bool)> {
+        let icons = self.icons.iter().filter(|icon| !icon.removed);
+        let held = icons.filter(|icon| icon.holder == holder);
+        held.map(|icon| (icon.name, icon.show_tip)).collect()
+    }
+
+    /// 删掉不知道还在不在 Explorer 那里的图标。返回删没删。
+    pub fn remove_unheld(&mut self, name: &Name) -> bool {
+        let is_unheld = |icon: &Icon| icon.holder.is_invalid();
+        self.find(name).is_some_and(is_unheld) && self.remove(name)
+    }
+
+    /// 各个图标的主人，可能有重复的。
+    pub fn owners(&self) -> impl Iterator<Item = HWND> {
+        self.icons.iter().map(|icon| icon.name.owner)
     }
 
     fn update(&mut self, name: &Name, f: impl FnOnce(&mut Icon)) -> bool {
@@ -216,7 +305,7 @@ pub fn renew(old: Option<Arc<RenderImage>>, new: RgbaImage) -> Arc<RenderImage> 
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::Shell::NIM_ADD;
+    use windows::Win32::UI::Shell::NIM_MODIFY;
 
     use super::*;
 
@@ -406,6 +495,71 @@ mod tests {
         assert!(!area.retain_owners(|owner| owner != HWND(0x300 as _)));
         assert!(area.retain_owners(|owner| owner != HWND(0x100 as _)));
         assert_eq!(ids(&mut area), [2]);
+    }
+
+    #[test]
+    fn 没收全的只请一次() {
+        let mut area = Area::default();
+        area.add(&request(1), None);
+        assert!(area.is_complete(&request(1).name) && !area.is_doubtful());
+        // 第一次见到它就是在更新，说明漏了添加
+        let mut late = request(2);
+        late.action = NIM_MODIFY;
+        area.add(&late, None);
+        assert!(area.contains(&late.name) && !area.is_complete(&late.name));
+        assert!(area.is_doubtful());
+        assert_eq!(area.take_doubtful(), [late.name.owner]);
+        area.modify(&late, None);
+        assert!(!area.is_doubtful() && !area.is_complete(&late.name));
+        // 重新登记了
+        area.add(&request(2), None);
+        assert!(area.is_complete(&late.name));
+        // 又漏了，可以再请一次。一个窗口有几个图标，说一声就够了
+        area.doubt(&late.name);
+        area.doubt(&request(1).name);
+        assert_eq!(area.take_doubtful(), [late.name.owner]);
+        // 删掉的不用请
+        area.doubt(&late.name);
+        area.remove(&late.name);
+        assert!(!area.is_doubtful() && area.take_doubtful().is_empty());
+    }
+
+    #[test]
+    fn 刚添加就失守可能漏了版本() {
+        let mut area = Area::default();
+        area.add(&request(1), None);
+        area.add(&request(2), None);
+        area.set_version(&request(2).name, 4);
+        area.doubt_recent(Duration::ZERO);
+        assert!(!area.is_doubtful());
+        area.doubt_recent(Duration::from_secs(60));
+        assert!(!area.is_complete(&request(1).name));
+        assert!(area.is_complete(&request(2).name));
+    }
+
+    #[test]
+    fn 只删确实不在了的() {
+        let (old, new) = (HWND(0x10 as _), HWND(0x20 as _));
+        let mut area = Area::default();
+        for uid in [1, 2, 3] {
+            area.add(&request(uid), None);
+        }
+        area.hold(&request(1).name, old);
+        area.hold(&request(2).name, new);
+        let held = |area: &Area, holder| -> Vec<u32> {
+            let held = area.held_by(holder).into_iter();
+            held.map(|(name, _)| name.uid).collect()
+        };
+        assert_eq!(held(&area, old), [1]);
+        assert_eq!(held(&area, new), [2]);
+        assert!(!area.remove_unheld(&request(1).name));
+        // 问之前先当作不知道，问的途中又加了回来就不能删
+        area.hold(&request(2).name, HWND::default());
+        assert!(area.remove_unheld(&request(2).name));
+        assert_eq!(ids(&mut area), [1, 3]);
+        // 重新添加后要重新确认
+        area.add(&request(1), None);
+        assert!(held(&area, old).is_empty());
     }
 
     #[test]

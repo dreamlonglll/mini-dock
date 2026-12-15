@@ -9,6 +9,7 @@ use windows::Win32::{
 };
 
 use super::{Button, TrayInput, wire::words};
+use crate::win::taskbar;
 
 /// 一次操作要告诉程序的消息，按顺序发。
 pub fn messages(input: TrayInput, version: u32) -> Vec<u32> {
@@ -86,19 +87,14 @@ impl Contact {
             log::debug!("消息 {message:#x} 没能发给 {:?}：{error}", self.owner);
         }
     }
+}
 
-    /// 允许程序把自己切到前台，否则它弹出的菜单点别处关不掉。鼠标点的是 dock，这个权利在我们手上，每点一次
-    /// 都要重新给。
-    pub fn yield_foreground(&self) {
-        let mut process = 0;
-        // SAFETY: 只读查询；放弃的只是本进程的权利
-        let allowed = unsafe {
-            GetWindowThreadProcessId(self.owner, Some(&mut process));
-            AllowSetForegroundWindow(process)
-        };
-        if let Err(error) = allowed {
-            log::debug!("没能把前台让给进程 {process}：{error}");
-        }
+/// 把切到前台的权利让给这个窗口所属的程序。
+pub fn yield_foreground(window: HWND) {
+    let process = taskbar::process(window);
+    // SAFETY: 放弃的只是本进程的权利
+    if let Err(error) = unsafe { AllowSetForegroundWindow(process) } {
+        log::debug!("没能把前台让给进程 {process}：{error}");
     }
 }
 

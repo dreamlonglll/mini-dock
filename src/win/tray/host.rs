@@ -1,14 +1,15 @@
 //! 托盘线程：建一个和任务栏同名的窗口抢在 Explorer 前面，收下程序发来的消息，再转给 Explorer。角标和“请求
 //! 注意”也是发给任务栏的，顺路留一份。
 //!
-//! 程序都在同步等我们答复，这里不能做会卡住的事。转发时要等 Explorer，等待期间照样会收到别的消息，也就是
+//! 程序都在同步等我们答复，这里不能做会卡住的事。转发时要等 Explorer，等待期间可能还会收到别的消息，也就是
 //! 会重入，所以不能在 [`with`] 里转发。
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
-    ptr,
+    collections::{HashMap, HashSet},
+    mem, ptr,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -34,13 +35,14 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, PCWSTR, w},
+    core::{PCWSTR, w},
 };
 
 use super::{
     Mark, Marks, TrayIcon, TrayInput,
     area::{self, Area},
     flash::Flashes,
+    front::{self, NOTIFY_CLASS, Pace, TRAY_CLASS},
     mouse::{self, Contact},
     relay::{self, Parcel},
     settings::{Settings, Store},
@@ -49,7 +51,7 @@ use super::{
 use crate::win::{
     icons,
     shell::{self, Event},
-    taskbar,
+    taskbar, taskbar_created,
 };
 
 /// 一次鼠标操作：图标编号、做了什么、图标此刻的位置。
@@ -57,9 +59,6 @@ pub type Input = (u32, TrayInput, RECT);
 
 /// 发给托盘线程：来了新的 [`Input`]
 pub const INPUT: u32 = WM_APP + 1;
-
-const TRAY_CLASS: PCWSTR = w!("Shell_TrayWnd");
-const NOTIFY_CLASS: PCWSTR = w!("TrayNotifyWnd");
 
 /// `ITaskbarList3::SetOverlayIcon` 发给任务带窗口的消息：wParam 是窗口，lParam 是图标，空的表示去掉
 const SET_OVERLAY: u32 = WM_USER + 79;
@@ -74,8 +73,12 @@ enum Timer {
     Publish = 1,
     /// 重新读图标的设置
     Reload,
-    /// 再试一次抢到最前面
+    /// 看看是不是在最前面，不在就抢
     Raise,
+    /// 真任务栏可能才挪好地方，再跟一次
+    Follow,
+    /// 补上漏掉的登记
+    Recover,
     /// 补发 Explorer 没收到的消息
     Resend,
     /// 鼠标在图标上停够了
@@ -94,6 +97,11 @@ thread_local! {
 
 struct Host {
     events: Sender<Event>,
+    pace: Pace,
+    /// 没守住最前面的话，那一刻已有的顶层窗口
+    lapse: Option<HashSet<isize>>,
+    /// 已经让所有程序登记过一遍了
+    announced: bool,
     area: Area,
     store: Option<Store>,
     settings: Settings,
@@ -123,6 +131,9 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
     let changed = store.as_ref().map(Store::changed);
     HOST.set(Some(Host {
         events,
+        pace: Pace::default(),
+        lapse: None,
+        announced: false,
         area: Area::default(),
         store,
         settings,
@@ -146,14 +157,11 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
         hook(event);
     }
     on_foreground(HWND::default());
-    place();
-    raise();
+    front::place(TRAY.get());
+    raise(Cue::Reorder);
     // SAFETY: 只读查询
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
-    // 各个程序有快有慢，第一批多攒一会儿，界面好一次摆齐。之后的变化按平常的节奏发
-    Timer::Publish.start(300);
-    announce();
-    greet_windows();
+    recover();
     pump(&inbox, changed.as_slice());
 }
 
@@ -232,6 +240,12 @@ impl Timer {
         }
     }
 
+    /// 正在计时的话重新计时。
+    fn restart(self, delay: u32) {
+        self.stop();
+        self.start(delay);
+    }
+
     fn stop(self) {
         TIMERS.set(TIMERS.get() & !(1 << self as u32));
         // SAFETY: 没在计时就返回错误
@@ -240,7 +254,7 @@ impl Timer {
 
     fn from_id(id: usize) -> Option<Self> {
         use Timer::*;
-        let all = [Publish, Reload, Raise, Resend, Hover];
+        let all = [Publish, Reload, Raise, Follow, Recover, Resend, Hover];
         all.into_iter().find(|timer| *timer as usize == id)
     }
 }
@@ -302,13 +316,6 @@ fn create_windows() -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Explorer 启动、换缩放比例时广播的消息，程序收到后会重新登记图标。
-fn taskbar_created() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: 参数是常量字符串
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
-}
-
 fn shell_hook() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     // SAFETY: 参数是常量字符串
@@ -328,80 +335,142 @@ fn announce() {
 }
 
 /// 冒充 Explorer 刚给这些窗口建好任务栏按钮，守规矩的程序会把角标重新设一遍。
-fn greet_windows() {
-    extern "system" fn greet(window: HWND, message: LPARAM) -> BOOL {
-        // SAFETY: 只读查询，以及发一条不等处理的消息
-        unsafe {
-            // 别的虚拟桌面上的窗口也有角标，所以不用 shell 里那份“看得见的窗口”
-            if IsWindowVisible(window).as_bool() && shell::is_app_window(window) {
-                let _ = SendNotifyMessageW(window, message.0 as u32, WPARAM(0), LPARAM(0));
-            }
-        }
-        BOOL(1)
-    }
-    // SAFETY: 回调同步执行，参数只是一个消息编号
-    unsafe {
-        let message = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
-        let _ = EnumWindows(Some(greet), LPARAM(message as isize));
+fn greet(windows: impl Iterator<Item = HWND>) {
+    // SAFETY: 参数是常量字符串
+    let message = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+    // 别的虚拟桌面上的窗口也有角标，所以不用 shell 里那份“看得见的窗口”
+    // SAFETY: 只读查询
+    let is_app = |&window: &HWND| unsafe {
+        IsWindowVisible(window).as_bool() && shell::is_app_window(window)
+    };
+    for window in windows.filter(is_app) {
+        // SAFETY: 只是发消息，不等对方处理；窗口没了就返回错误
+        let _ = unsafe { SendNotifyMessageW(window, message, WPARAM(0), LPARAM(0)) };
     }
 }
 
-/// 保证按类名找任务栏窗口时先找到我们：找到的是 Z 序靠上的那个。
-fn raise() {
-    let is_first = || {
-        // SAFETY: 只读查询
-        unsafe { FindWindowW(TRAY_CLASS, None) }.is_ok_and(|first| first == TRAY.get())
-    };
-    if is_first() {
+/// 为什么要看一眼是不是还在最前面。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cue {
+    /// 有窗口换了上下顺序
+    Reorder,
+    /// 换了前台窗口
+    Foreground,
+    /// 真任务栏可能挪了地方
+    Moved,
+    /// 约好的时间到了
+    Timer,
+}
+
+/// 保证在最前面，不在就抢。
+fn raise(cue: Cue) {
+    let tray = TRAY.get();
+    if front::is_first(tray) {
+        match cue {
+            Cue::Moved => front::place(tray),
+            Cue::Timer => {
+                // 抢到之后过了一阵还没丢，安稳下来了
+                with(|host| host.pace = Pace::default());
+                recover();
+            }
+            Cue::Reorder | Cue::Foreground => {}
+        }
         return;
     }
-    place();
-    if !is_first() {
-        // 开始菜单打开时，Explorer 会把任务栏提到普通窗口够不着的层级。它放下来时不一定有事件，只能隔一会儿
-        // 看一眼，抢回最前就停
-        log::debug!("暂时抢不到最前面");
-        Timer::Raise.start(500);
+    let now = with(|host| {
+        if host.lapse.is_none() {
+            let windows = front::windows().into_iter();
+            host.lapse = Some(windows.map(|window| window.0 as isize).collect());
+        }
+        host.area.doubt_recent(Duration::from_secs(1));
+        cue == Cue::Timer || host.pace.stir(cue == Cue::Foreground)
+    });
+    if now {
+        front::place(tray);
+        let won = front::is_first(tray);
+        Timer::Raise.restart(with(|host| host.pace.tried(won)));
     }
 }
 
-/// 放到最上面，并和真任务栏占同一块地方：有的程序按任务栏和托盘的位置决定自己弹在哪。
-fn place() {
-    let notify = |tray| {
-        // SAFETY: 只读查询
-        unsafe { FindWindowExW(Some(tray), None, NOTIFY_CLASS, None) }.ok()
-    };
-    let rect = |window: Option<HWND>| {
-        let mut rect = RECT::default();
-        if let Some(window) = window {
-            // SAFETY: 只读查询；失败时矩形为空
-            let _ = unsafe { GetWindowRect(window, &mut rect) };
-        }
-        rect
-    };
-    let (tray, explorer) = (TRAY.get(), taskbar::explorer());
-    let outer = rect(explorer);
-    let inner = rect(explorer.and_then(notify));
-    for (window, order, rect, left, top) in [
-        (Some(tray), HWND_TOPMOST, outer, 0, 0),
-        // 子窗口的坐标从父窗口算起
-        (notify(tray), HWND_TOP, inner, outer.left, outer.top),
-    ] {
-        // SAFETY: 两个都是自己的窗口
-        let moved = unsafe {
-            SetWindowPos(
-                window.unwrap_or_default(),
-                Some(order),
-                rect.left - left,
-                rect.top - top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )
-        };
-        if let Err(error) = moved {
-            log::error!("摆放托盘窗口失败：{error}");
+/// 没守住最前面的那段时间里，程序的消息直接进了 Explorer。安稳之后把漏掉的补上。
+///
+/// 漏了哪些没处问：Explorer 只肯说某个图标在不在，不说它有哪些图标、回调消息是什么，只能请程序重新登记。但不能
+/// 每次都像启动时那样广播，否则开一次开始菜单，所有图标都要重来一遍。所以只请两种：看得出消息没收全的图标的主人；
+/// 这段时间里新开了窗口、我们却没见过它的图标的程序。
+fn recover() {
+    let tray = TRAY.get();
+    // 这时程序来登记也到不了这里，或者问不了 Explorer。抢回来、补发完之后会再来
+    if !front::is_first(tray) || relay::is_behind() {
+        return;
+    }
+    if !with(|host| mem::replace(&mut host.announced, true)) {
+        with(|host| host.lapse = None);
+        // 各个程序有快有慢，第一批多攒一会儿，界面好一次摆齐。之后的变化按平常的节奏发
+        Timer::Publish.start(300);
+        announce();
+        return greet(front::windows().into_iter());
+    }
+    let explorer = taskbar::explorer();
+    let lapse = with(|host| host.lapse.take());
+    if lapse.is_some()
+        && let Some(explorer) = explorer
+        && !forget_deleted(explorer)
+    {
+        with(|host| host.lapse = lapse);
+        return Timer::Recover.start(1000);
+    }
+    let mut owners = with(|host| host.area.take_doubtful());
+    if let Some(before) = lapse {
+        let windows = front::windows();
+        let is_new = |window: &&HWND| !before.contains(&(window.0 as isize));
+        // 有图标的不用再问。Explorer 自己的图标在它启动时就登记过了
+        let icons = with(|host| host.area.owners().collect::<Vec<_>>()).into_iter();
+        let known = icons.chain([tray]).chain(explorer);
+        let known: HashSet<u32> = known.map(taskbar::process).collect();
+        let newcomers = windows.iter().filter(is_new).copied();
+        let newcomers: HashSet<u32> = newcomers.map(taskbar::process).collect();
+        // 不知道它用哪个窗口收，所以和广播一样，每个顶层窗口都发
+        owners.extend(windows.iter().filter(|window| {
+            let process = taskbar::process(**window);
+            newcomers.contains(&process) && !known.contains(&process)
+        }));
+        // 任务栏对象也可能正好在这时连到了 Explorer，那样角标就一直到不了我们这里
+        greet(windows.iter().filter(is_new).copied());
+    }
+    for owner in owners {
+        log::debug!("请窗口 {owner:?} 重新登记图标");
+        // SAFETY: 只是发消息，不等对方处理；窗口没了就返回错误
+        let _ = unsafe { SendNotifyMessageW(owner, taskbar_created(), WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// 挨个问 Explorer 图标还在不在，不在的就是刚才删了。返回问没问完。
+fn forget_deleted(explorer: HWND) -> bool {
+    for (name, show_tip) in with(|host| host.area.held_by(explorer)) {
+        // 等答复时程序可能又把它加了回来，那样答复就不算数了。所以先当作不知道，加回来时会重新记上
+        with(|host| host.area.hold(&name, HWND::default()));
+        match relay::holds(explorer, &name, show_tip) {
+            Some(false) => {
+                if with(|host| host.area.remove_unheld(&name)) {
+                    log::debug!("{name:?} 已经不在了");
+                    publish_soon();
+                }
+            }
+            answer => {
+                with(|host| host.area.hold(&name, explorer));
+                if answer.is_none() {
+                    return false;
+                }
+            }
         }
     }
+    true
+}
+
+/// 真任务栏可能挪了地方，跟过去。它也是刚收到同样的通知，也许还没挪好，所以过一会儿再跟一次。
+fn follow() {
+    raise(Cue::Moved);
+    Timer::Follow.restart(1000);
 }
 
 extern "system" fn default_proc(
@@ -445,8 +514,18 @@ extern "system" fn tray_proc(
             if !ANNOUNCING.get() {
                 log::info!("任务栏重新创建了，程序会重新登记图标");
                 relay::forget();
-                raise();
+                // 不一定是重启，主屏换了缩放比例也会这样广播
+                follow();
             }
+            LRESULT(0)
+        }
+        // 换了分辨率或主屏，任务栏换了边或高度
+        WM_DISPLAYCHANGE => {
+            follow();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETWORKAREA.0 => {
+            follow();
             LRESULT(0)
         }
         _ if message == shell_hook() => {
@@ -454,7 +533,17 @@ extern "system" fn tray_proc(
             LRESULT(0)
         }
         // 有的程序用这些消息让任务栏干活，比如最小化所有窗口
-        WM_COMMAND | WM_USER..=0xBFFF => relay::pass(taskbar::explorer(), message, wparam, lparam),
+        WM_COMMAND | WM_USER..=0xBFFF => {
+            let explorer = taskbar::explorer();
+            if message == WM_COMMAND
+                && let Some(explorer) = explorer
+            {
+                // 系统投递命令之前，先允许了任务栏切到前台，也就是我们。不转给 Explorer 的话，它弹出的“运行”等
+                // 对话框会被别的窗口挡住
+                mouse::yield_foreground(explorer);
+            }
+            relay::pass(explorer, message, wparam, lparam)
+        }
         _ => default_proc(window, message, wparam, lparam),
     }
 }
@@ -504,11 +593,12 @@ fn on_copy_data(sender: WPARAM, lparam: LPARAM) -> LRESULT {
 
 /// `Shell_NotifyIcon`。返回收没收，程序会当作函数的返回值。
 fn on_notify(mut parcel: Parcel) -> bool {
+    let explorer = taskbar::explorer();
     let Some(notify) = Notify::parse(parcel.data()) else {
-        return relay::relay(&parcel) == Some(true);
+        return relay::relay(explorer, &parcel, true) == Some(true);
     };
     let name = notify.name;
-    let known = with(|host| host.area.contains(&name));
+    let (known, complete) = with(|host| (host.area.contains(&name), host.area.is_complete(&name)));
     log::debug!("托盘消息 {:?} {name:?}，已有={known}", notify.action);
     if notify.action == NIM_SETFOCUS {
         // Explorer 收到后会按类名找任务栏窗口切到前台，找到的却是我们。反正它的任务栏藏着，不转了
@@ -517,16 +607,18 @@ fn on_notify(mut parcel: Parcel) -> bool {
     // 程序一拿到答复就可能销毁图标，先取出来
     let image = notify.icon.and_then(icons::from_handle);
     let built_in = area::is_built_in(&name);
-    if is_explorer(name.owner) {
+    let mut awaited = true;
+    if explorer.is_some_and(|tray| taskbar::process(tray) == taskbar::process(name.owner)) {
         // Explorer 自己的图标。它等我们答复时不处理别的消息，转回去就互相卡住了，所以先答复再转
         parcel = parcel.with_own_icons();
         // SAFETY: 正在处理的就是它发来的消息
         let _ = unsafe { ReplyMessage(LRESULT(!built_in as isize)) };
+        awaited = false;
     }
-    let mut accepted = relay::relay(&parcel);
-    if notify.action == NIM_ADD && accepted == Some(false) && !known {
-        // 我们接手之前它就在 Explorer 那里，重复添加会被拒绝。改成更新再问一次，才知道是不是真的不合规矩
-        accepted = relay::relay(&parcel.with_action(NIM_MODIFY));
+    let mut accepted = relay::relay(explorer, &parcel, awaited);
+    if notify.action == NIM_ADD && accepted == Some(false) && !complete {
+        // 我们没赶上的时候它就在 Explorer 那里了，重复添加会被拒绝。改成更新再问一次，才知道是不是真的不合规矩
+        accepted = relay::relay(explorer, &parcel.with_action(NIM_MODIFY), awaited);
     }
     if relay::is_behind() {
         Timer::Resend.start(1000);
@@ -536,35 +628,38 @@ fn on_notify(mut parcel: Parcel) -> bool {
     }
     // SAFETY: 只读查询
     let exists = unsafe { IsWindow(Some(name.owner)) }.as_bool();
-    let changed = with(|host| match notify.action {
-        NIM_MODIFY if known => host.area.modify(&notify, image),
-        // 有的程序不理会 `TaskbarCreated`，第一次见到它就是在更新图标
-        NIM_ADD | NIM_MODIFY => {
-            let accepted = accepted.unwrap_or(notify.action == NIM_ADD && exists);
-            if accepted {
-                host.area.add(&notify, image);
-            }
-            accepted
+    let (changed, doubtful) = with(|host| {
+        if !known && accepted == Some(true) && matches!(notify.action, NIM_MODIFY | NIM_SETVERSION)
+        {
+            // 第一次见到它不是在添加：添加那一次漏掉了，或者程序没理会我们启动时的广播
+            host.area.add(&notify, None);
         }
-        NIM_DELETE => host.area.remove(&name),
-        NIM_SETVERSION => host.area.set_version(&name, notify.version),
-        _ => false,
+        let changed = match notify.action {
+            NIM_ADD if accepted.unwrap_or(exists) => {
+                host.area.add(&notify, image);
+                true
+            }
+            NIM_MODIFY => host.area.modify(&notify, image),
+            NIM_DELETE => host.area.remove(&name),
+            // 版本号不合规矩会被拒绝，图标照旧
+            NIM_SETVERSION if accepted != Some(false) => {
+                host.area.set_version(&name, notify.version)
+            }
+            _ => false,
+        };
+        // 拒绝重复添加，也说明它在那里
+        if accepted == Some(true) || notify.action == NIM_ADD && accepted.is_some() {
+            host.area.hold(&name, explorer.unwrap_or_default());
+        }
+        (changed, host.area.is_doubtful())
     });
     if changed {
         publish_soon();
     }
+    if doubtful {
+        Timer::Recover.start(500);
+    }
     changed || accepted == Some(true)
-}
-
-/// 窗口是不是 Explorer 的。
-fn is_explorer(window: HWND) -> bool {
-    let process = |window| {
-        let mut process = 0;
-        // SAFETY: 只读查询；窗口无效时留在 0
-        unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
-        process
-    };
-    taskbar::explorer().is_some_and(|tray| process(tray) == process(window))
 }
 
 /// `Shell_NotifyIconGetRect`。不知道图标在哪时返回 `None`。
@@ -708,12 +803,18 @@ fn on_timer(timer: Timer) {
             host.settings = host.store.as_ref().map(Store::read).unwrap_or_default();
             host.publish();
         }),
-        Timer::Raise => raise(),
+        Timer::Raise => raise(Cue::Timer),
+        Timer::Follow => raise(Cue::Moved),
+        Timer::Recover => recover(),
         Timer::Resend => {
             relay::resend();
             if relay::is_behind() {
-                Timer::Resend.start(1000);
+                return Timer::Resend.start(1000);
             }
+            for name in relay::take_dropped() {
+                with(|host| host.area.doubt(&name));
+            }
+            recover();
         }
         Timer::Hover => {
             let hovered = with(|host| {
@@ -753,10 +854,10 @@ extern "system" fn on_event(
         // 顶层窗口换了上下顺序。前台变化也看一眼：任务栏从更高的层级放下来时没有换序的事件
         // SAFETY: 只读查询
         EVENT_OBJECT_REORDER if window != unsafe { GetDesktopWindow() } => {}
-        EVENT_OBJECT_REORDER => raise(),
+        EVENT_OBJECT_REORDER => raise(Cue::Reorder),
         EVENT_SYSTEM_FOREGROUND => {
             on_foreground(window);
-            raise();
+            raise(Cue::Foreground);
         }
         _ => {}
     }
@@ -786,7 +887,8 @@ fn on_input(id: u32, input: TrayInput, anchor: RECT) {
         }
     }
     if !matches!(input, TrayInput::Enter | TrayInput::Move | TrayInput::Leave) {
-        contact.yield_foreground();
+        // 不然程序弹出的菜单点别处关不掉。鼠标点的是 dock，这个权利在我们手上，每点一次都要重新给
+        mouse::yield_foreground(contact.owner);
     }
     for message in mouse::messages(input, contact.version) {
         contact.tell(message);
