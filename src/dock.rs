@@ -2,6 +2,12 @@
 //!
 //! 所有动画都在这里推进：每帧算一次弹簧和布局，直接画图标。窗口尺寸在动画期间不变。
 
+mod bubble;
+mod glyphs;
+mod marks;
+mod paint;
+mod tail;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -9,23 +15,26 @@ use std::{
 
 use flume::Sender;
 use gpui::{
-    BorderStyle, Bounds, ContentMask, Context, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    RenderImage, Styled as _, Window, WindowAppearance, canvas, div, point, px, quad, size,
-    transparent_black, white,
+    App as Gpui, ContentMask, Context, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, Size, Styled as _, Window, WindowAppearance,
+    canvas, point, px,
 };
 
 use crate::{
     config::Config,
-    layout::{self, Focus, Layout, Metrics},
+    layout::{self, Focus, Layout, Metrics, Spot},
     motion::{self, Spring, Tick},
     win::{
         shell::{App, Event, Shell},
         surface::Layers,
-        system::{Status, System},
-        tray::{Marks, Tray, TrayIcon},
+        system::{Panel, Status, System},
+        tray::{Button, Marks, Tray, TrayIcon, TrayInput},
     },
 };
+use bubble::Bubble;
+use marks::{Alert, Badge};
+use paint::Palette;
+use tail::Tail;
 
 /// 停下来之后的第一帧没有上一帧可比，按 60Hz 起步
 const FIRST_FRAME: f32 = 1.0 / 60.0;
@@ -34,6 +43,8 @@ const MAX_FRAME: f32 = 1.0 / 20.0;
 
 /// 按下后横向移动超过这么多像素才算拖动
 const DRAG_THRESHOLD: f32 = 6.0;
+/// 点完箭头后指针移动不到这么多像素，就当作没动过
+const STILL: f32 = 4.0;
 /// 点得急的时候手还在动。这么快就松开、图标又没换位置的，仍然算点击
 const QUICK_CLICK: Duration = Duration::from_millis(250);
 /// 松手后最多带着这个速度归位（格/秒），再快会冲到邻居身上
@@ -50,13 +61,22 @@ pub struct DockView {
     plays: bool,
     /// 屏幕缩放
     scale: f32,
+    start: Start,
     items: Vec<Item>,
     /// 第一份应用列表到达前为假：开机时已有的应用直接就位，不逐个弹出
     populated: bool,
     foreground: isize,
-    pointer: f32,
+    marks: Marks,
+    tail: Tail,
+    bubble: Bubble,
+    pointer: Point<Pixels>,
     /// 上一帧鼠标是否在 dock 上
     hovered: bool,
+    /// 指针下的东西。按着的时候只认按着的那个
+    hot: Option<Target>,
+    /// 点过展开箭头之后，指针还停在这里没动。右边没地方时整条会往左让，箭头就从指针下移开了；这时
+    /// 接着点还算点它，不会点到滑过来的图标上
+    toggled: Option<Point<Pixels>>,
     /// 放大的展开程度
     magnify: Spring,
     /// 收回途中从另一处重新移入时，放大中心从旧位置滑到指针处的剩余距离
@@ -70,9 +90,23 @@ pub struct DockView {
     stats: Option<Stats>,
 }
 
-/// 鼠标左键按下后还没松开。
+/// dock 上能用鼠标操作的东西。
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Start,
+    App(String),
+    /// 托盘的展开箭头
+    Arrow,
+    Tray(u32),
+    Status,
+    Clock,
+}
+
+/// 按下后还没松开。
 struct Press {
-    app: String,
+    button: MouseButton,
+    /// 按在什么上面，空白处为空
+    target: Option<Target>,
     /// 按下时指针的位置和时刻
     x: f32,
     since: Instant,
@@ -89,6 +123,13 @@ struct Drag {
     origin: usize,
 }
 
+/// 开始按钮。
+struct Start {
+    press: Spring,
+    /// 开始菜单开着：1，关着：0
+    open: Spring,
+}
+
 struct Item {
     app: App,
     /// 1 在场，0 已离开
@@ -98,6 +139,22 @@ struct Item {
     press: Spring,
     /// 指示条：1 前台，0 后台
     active: Spring,
+    badge: Badge,
+    alert: Alert,
+}
+
+impl Item {
+    /// 从各窗口汇总角标和请求。`settled` 为真时直接就位，不做动画。
+    fn mark(&mut self, marks: &Marks, settled: bool, retired: &mut Vec<Arc<RenderImage>>) {
+        let windows = self.app.windows.iter();
+        let marks = windows.filter_map(|window| Some((*window, marks.get(window)?)));
+        // 窗口按最近用过的排，取第一个有角标的
+        let badge = marks.clone().find_map(|(_, mark)| mark.badge.clone());
+        self.badge.set(badge, settled, retired);
+        let requests = marks.filter(|(_, mark)| mark.alert != 0);
+        let requests = requests.map(|(window, mark)| (window, mark.alert));
+        self.alert.set(requests.collect(), settled);
+    }
 }
 
 impl DockView {
@@ -119,11 +176,20 @@ impl DockView {
             config,
             plays,
             scale,
+            start: Start {
+                press: Spring::at(1.0),
+                open: Spring::at(0.0),
+            },
             items: Vec::new(),
             populated: false,
             foreground: 0,
-            pointer: 0.0,
+            marks: Marks::new(),
+            tail: Tail::new(),
+            bubble: Bubble::new(),
+            pointer: Point::default(),
             hovered: false,
+            hot: None,
+            toggled: None,
             magnify: Spring::at(0.0),
             drift: Spring::at(0.0),
             press: None,
@@ -158,19 +224,26 @@ impl DockView {
         cx.notify();
     }
 
-    pub fn set_tray(&mut self, _icons: &[TrayIcon], cx: &mut Context<Self>) {
+    pub fn set_tray(&mut self, icons: &[TrayIcon], cx: &mut Context<Self>) {
+        self.tail.set_icons(icons, &mut self.retired);
         cx.notify();
     }
 
-    pub fn set_marks(&mut self, _marks: &Marks, cx: &mut Context<Self>) {
+    pub fn set_marks(&mut self, marks: &Marks, cx: &mut Context<Self>) {
+        self.marks.clone_from(marks);
+        for item in &mut self.items {
+            item.mark(&self.marks, false, &mut self.retired);
+        }
         cx.notify();
     }
 
-    pub fn set_status(&mut self, _status: &Status, cx: &mut Context<Self>) {
+    pub fn set_status(&mut self, status: &Status, cx: &mut Context<Self>) {
+        self.tail.set_status(status);
         cx.notify();
     }
 
-    pub fn set_start_menu(&mut self, _open: bool, cx: &mut Context<Self>) {
+    pub fn set_start_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.start.open.set_target(if open { 1.0 } else { 0.0 });
         cx.notify();
     }
 
@@ -187,6 +260,8 @@ impl DockView {
                     self.retired.extend(replaced);
                     // 离开途中又打开：从当前位置折返
                     item.presence.set_target(1.0);
+                    // 窗口或它们的先后变了，该显示谁的角标也可能跟着变
+                    item.mark(&self.marks, false, &mut self.retired);
                 }
                 None => item.presence.set_target(0.0),
             }
@@ -197,13 +272,16 @@ impl DockView {
             }
             let mut presence = Spring::at(if self.populated { 0.0 } else { 1.0 });
             presence.set_target(1.0);
-            let item = Item {
+            let mut item = Item {
                 app: app.clone(),
                 presence,
                 shift: Spring::at(0.0),
                 press: Spring::at(1.0),
                 active: Spring::at(0.0),
+                badge: Badge::new(),
+                alert: Alert::new(),
             };
+            item.mark(&self.marks, !self.populated, &mut self.retired);
             let left = index.checked_sub(1).and_then(|i| self.index(&apps[i].id));
             self.items.insert(left.map_or(0, |left| left + 1), item);
         }
@@ -253,30 +331,40 @@ impl DockView {
     }
 
     fn layout(&self, width: f32) -> (Metrics, Layout) {
-        let metrics = self.metrics().fit(width, self.items.len());
+        let (presence, tail) = (self.presence(), self.tail.layout());
+        let apps = presence.iter().map(|p| p.max(0.0)).sum();
+        let metrics = self.metrics().fit(width, apps, &tail);
         let focus = Focus {
-            x: self.pointer + self.drift.value(),
+            x: f32::from(self.pointer.x) + self.drift.value(),
             amount: self.magnify.value(),
         };
-        let layout = Layout::new(width, &self.presence(), metrics, focus);
+        let layout = Layout::new(width, &presence, &tail, metrics, focus);
         (metrics, layout)
     }
 
-    /// 推进所有动画，返回是否还需要下一帧。`width` 是窗口宽度。
-    fn advance(&mut self, now: Instant, width: f32) -> bool {
+    /// 推进所有动画，返回是否还需要下一帧。`area` 是窗口大小。
+    fn advance(&mut self, now: Instant, area: Size<Pixels>, cx: &mut Context<Self>) -> bool {
         let elapsed = self.last_frame.map(|last| now - last);
         let tick = Tick {
             dt: elapsed.map_or(FIRST_FRAME, |e| e.as_secs_f32().min(MAX_FRAME))
                 * self.config.animation.speed,
             plays: self.plays,
         };
+        let width = f32::from(area.width);
 
         self.hovered = self.layers.as_ref().is_some_and(Layers::hovered);
         if !self.hovered {
             self.let_go();
+            self.toggled = None;
         }
-        // 关掉动画时也不放大：位置变化本身就是动效，改用静态高亮
-        let expanded = self.hovered && self.plays;
+        let dragging = self
+            .press
+            .as_ref()
+            .is_some_and(|press| press.drag.is_some());
+        let on_tail = f32::from(self.pointer.x) >= self.layout(width).1.tail();
+        // 关掉动画时也不放大：位置变化本身就是动效，改用静态高亮。指针在右侧时同样不放大：那里的图标
+        // 小，整条一动就点偏了
+        let expanded = self.hovered && self.plays && (dragging || !on_tail);
         self.magnify.set_target(if expanded { 1.0 } else { 0.0 });
         let token = if expanded {
             motion::HOVER_IN
@@ -286,6 +374,7 @@ impl DockView {
         let mut moving = self.magnify.tick(token, 0.002, tick);
         moving |= self.drift.tick(motion::HOVER_IN, 0.1, tick);
 
+        let pressed = self.press.as_ref().and_then(|press| press.target.as_ref());
         for item in &mut self.items {
             let token = if item.presence.target() > 0.5 {
                 motion::ENTER
@@ -294,14 +383,12 @@ impl DockView {
             };
             moving |= item.presence.tick(token, 0.004, tick);
 
-            let press = self.press.as_ref().filter(|p| p.app == item.app.id);
-            let dragged = press.is_some_and(|press| press.drag.is_some());
-            if !dragged {
+            let held = matches!(pressed, Some(Target::App(app)) if *app == item.app.id);
+            if !(held && dragging) {
                 moving |= item.shift.tick(motion::SHIFT, 0.004, tick);
             }
             // 拖起来之后恢复原来的大小
-            let pressed = press.is_some() && !dragged;
-            item.press.set_target(if pressed && self.plays {
+            item.press.set_target(if held && !dragging && self.plays {
                 motion::PRESSED_SCALE
             } else {
                 1.0
@@ -311,8 +398,24 @@ impl DockView {
             let active = item.app.windows.contains(&self.foreground);
             item.active.set_target(if active { 1.0 } else { 0.0 });
             moving |= item.active.tick(motion::INDICATOR, 0.004, tick);
+            moving |= item.badge.tick(tick, &mut self.retired);
+            moving |= item.alert.tick(tick);
         }
+        let held = pressed == Some(&Target::Start) && self.plays;
+        self.start
+            .press
+            .set_target(if held { motion::PRESSED_SCALE } else { 1.0 });
+        moving |= self.start.press.tick(motion::PRESS, 0.002, tick);
+        moving |= self.start.open.tick(motion::INDICATOR, 0.004, tick);
+        moving |= self.tail.tick(tick);
         moving |= self.carry(width, tick.dt);
+
+        // 位置都定了，再看指针下是什么：指针不动，东西也可能从它下面经过
+        self.aim(area, now, cx);
+        moving |= self
+            .tail
+            .touch(self.hot.as_ref(), self.press.is_some(), tick);
+        moving |= self.bubble.tick(tick);
 
         if let Some(stats) = &mut self.stats {
             stats.record(elapsed, moving);
@@ -323,15 +426,13 @@ impl DockView {
 
     /// 让拖着的图标跟住指针，经过别的图标时和它换位。返回是否正在拖。
     fn carry(&mut self, width: f32, dt: f32) -> bool {
-        let Some(press) = &self.press else {
-            return false;
-        };
-        let (Some(drag), Some(index)) = (&press.drag, self.index(&press.app)) else {
+        let Some((drag, index)) = self.press.as_ref().and_then(|press| self.dragged(press)) else {
             return false;
         };
         let (_, layout) = self.layout(width);
         let presence = self.presence();
-        let place = layout::hold(layout.place(self.pointer + drag.grab), &presence);
+        let x = f32::from(self.pointer.x) + drag.grab;
+        let place = layout::hold(layout.place(x), &presence);
         let target = layout::destination(&presence, index, place);
         if target != index {
             self.rearrange(|items| {
@@ -345,49 +446,152 @@ impl DockView {
         true
     }
 
-    fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let x = f32::from(event.position.x);
+    /// 正在拖的图标，和它现在排第几。
+    fn dragged<'a>(&self, press: &'a Press) -> Option<(&'a Drag, usize)> {
+        match &press.target {
+            Some(Target::App(app)) => Some((press.drag.as_ref()?, self.index(app)?)),
+            _ => None,
+        }
+    }
+
+    /// 更新指针下的东西：告诉托盘图标的主人指针来了或者走了，换掉提示气泡的内容。
+    fn aim(&mut self, area: Size<Pixels>, now: Instant, cx: &mut Context<Self>) {
+        let width = f32::from(area.width);
+        let mut hot = self
+            .hovered
+            .then(|| self.target(self.pointer, area))
+            .flatten();
+        if let Some(press) = &self.press {
+            hot = hot.filter(|hot| press.target.as_ref() == Some(hot));
+        }
+        let left = std::mem::replace(&mut self.hot, hot);
+        let changed = left != self.hot;
+        if changed {
+            if let Some(Target::Tray(icon)) = left {
+                self.tell(icon, TrayInput::Leave, width);
+            }
+            if let Some(Target::Tray(icon)) = self.hot {
+                self.tell(icon, TrayInput::Enter, width);
+            }
+        }
+        let tip = self.hot.as_ref().and_then(|target| self.tail.tip(target));
+        if self.bubble.aim(changed, tip.is_some(), now) {
+            self.bubble.timer = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(bubble::DELAY).await;
+                // 窗口可能已经关了
+                let _ = view.update(cx, |view, cx| {
+                    view.bubble.open();
+                    cx.notify();
+                });
+            }));
+        }
+        if let Some(target) = &self.hot
+            && let Some(tip) = tip
+            && let Some((left, right)) = self.part(target, width)
+        {
+            self.bubble.follow(tip, (left + right) * 0.5);
+        }
+    }
+
+    /// `position` 在不在 dock 上。窗口上方还有一大截是留给提示气泡的，那里不算。
+    fn inside(&self, position: Point<Pixels>, area: Size<Pixels>) -> bool {
+        let (metrics, layout) = self.layout(f32::from(area.width));
+        // 放大的图标会冒出底板一截
+        let reach = metrics.bar_height() + metrics.overhang();
+        (layout.left..layout.right).contains(&f32::from(position.x))
+            && (0.0..reach).contains(&f32::from(area.height - position.y))
+    }
+
+    /// 指针在 `position` 时指着什么。
+    fn target(&self, position: Point<Pixels>, area: Size<Pixels>) -> Option<Target> {
+        if self.toggled.is_some() && self.tail.position(&Target::Arrow).is_some() {
+            return Some(Target::Arrow);
+        }
+        if !self.inside(position, area) {
+            return None;
+        }
+        let (_, layout) = self.layout(f32::from(area.width));
+        match layout.spot(f32::from(position.x))? {
+            Spot::Start => Some(Target::Start),
+            Spot::App(index) => Some(Target::App(self.items[index].app.id.clone())),
+            Spot::Part(index) => self.tail.target(index),
+        }
+    }
+
+    /// 右侧的 `target` 现在画在哪里（左右边）。
+    fn part(&self, target: &Target, width: f32) -> Option<(f32, f32)> {
+        let index = self.tail.position(target)?;
+        self.layout(width).1.parts.get(index).copied()
+    }
+
+    /// 把鼠标操作转给托盘图标的主人。
+    fn tell(&self, icon: u32, input: TrayInput, width: f32) {
+        // 图标可能刚好在这时离开了
+        let Some((left, right)) = self.part(&Target::Tray(icon), width) else {
+            return;
+        };
+        let Some(layers) = &self.layers else {
+            return;
+        };
+        // 高度取整条底板：程序会贴着这个矩形弹出面板，只给图标那么大的话，面板会压住 dock
+        let height = self.layout(width).0.bar_height();
+        let anchor = layers.on_screen(left, right, height, self.scale);
+        self.tray.input(icon, input, anchor);
+    }
+
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let x = event.position.x;
         if !self.hovered {
             self.hovered = true;
             // 还没收完就从别处移入：让放大中心滑过去，而不是瞬移
-            let from = self.pointer + self.drift.value();
+            let from = f32::from(self.pointer.x - x) + self.drift.value();
             let visible = self.magnify.value() > 0.01;
-            self.drift.jump(if visible { from - x } else { 0.0 });
+            self.drift.jump(if visible { from } else { 0.0 });
         }
-        if event.pressed_button != Some(MouseButton::Left) {
+        let held = self.press.as_ref().map(|press| press.button);
+        if held.is_some() && event.pressed_button != held {
             // 松开的消息可能被别的窗口抢走
             self.let_go();
         }
-        self.point_at(x);
+        self.point_at(event.position);
+        let before = self.hot.clone();
+        let area = window.viewport_size();
+        self.aim(area, Instant::now(), cx);
+        if let Some(Target::Tray(icon)) = self.hot
+            && self.hot == before
+        {
+            self.tell(icon, TrayInput::Move, f32::from(area.width));
+        }
         cx.notify();
     }
 
-    /// 指针到了 `x`。按着图标移动得够远，就把它拖起来。
-    fn point_at(&mut self, x: f32) {
-        self.pointer = x;
+    /// 指针到了 `position`。按着图标移动得够远，就把它拖起来。
+    fn point_at(&mut self, position: Point<Pixels>) {
+        self.pointer = position;
+        let still = |from: &Point<Pixels>| (position - *from).magnitude() < f64::from(STILL);
+        self.toggled = self.toggled.filter(still);
         let Some(press) = &self.press else {
             return;
         };
-        let moved = x - press.x;
-        if press.drag.is_some() || moved.abs() <= DRAG_THRESHOLD {
+        let moved = f32::from(position.x) - press.x;
+        if press.drag.is_some()
+            || press.button != MouseButton::Left
+            || moved.abs() <= DRAG_THRESHOLD
+        {
             return;
         }
-        let Some(origin) = self.index(&press.app) else {
+        let Some(Target::App(app)) = &press.target else {
             return;
         };
-        self.lifted = Some(press.app.clone());
+        let Some(origin) = self.index(app) else {
+            return;
+        };
+        self.lifted = Some(app.clone());
         if let Some(press) = &mut self.press {
             // 留着 `DRAG_THRESHOLD` 这点距离不补，图标才不会在拖起来的瞬间跳一下
             let grab = press.grab - DRAG_THRESHOLD.copysign(moved);
             press.drag = Some(Drag { grab, origin });
         }
-    }
-
-    /// 松手。甩得快的时候最后一段移动还没画过，先按松手的位置换好位。
-    fn released_at(&mut self, x: Pixels, window: &Window) {
-        let width = f32::from(window.viewport_size().width);
-        self.point_at(f32::from(x));
-        self.carry(width, FIRST_FRAME);
     }
 
     /// 手势到此为止，不算点击：在 dock 外面松开，或鼠标被别的窗口抢走。
@@ -399,7 +603,7 @@ impl DockView {
 
     /// 拖动换了位置的话，把新顺序报给主循环并返回真。
     fn drop_icon(&self, press: &Press) -> bool {
-        let (Some(drag), Some(index)) = (&press.drag, self.index(&press.app)) else {
+        let Some((drag, index)) = self.dragged(press) else {
             return false;
         };
         if index == drag.origin {
@@ -407,59 +611,128 @@ impl DockView {
         }
         let present = self.items.iter().filter(|i| i.presence.target() > 0.5);
         let apps = present.map(|item| item.app.id.clone()).collect();
-        log::debug!("拖动 {}：{} -> {index}", press.app, drag.origin);
+        let moved = self.items[index].app.id.clone();
+        log::debug!("拖动 {moved}：{} -> {index}", drag.origin);
         // 主循环退出后没人收，忽略
-        let _ = self.events.send(Event::Reordered {
-            apps,
-            moved: press.app.clone(),
-        });
+        let _ = self.events.send(Event::Reordered { apps, moved });
         true
     }
 
-    fn hit(&self, x: Pixels, window: &Window) -> Option<&Item> {
-        let (_, layout) = self.layout(f32::from(window.viewport_size().width));
-        self.items.get(layout.hit(f32::from(x))?)
-    }
-
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 拖着图标时又按了别的键，不打断
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|press| press.drag.is_some())
+        {
+            return;
+        }
+        let area = window.viewport_size();
+        let width = f32::from(area.width);
+        // 上一次按下没等到松开的话，就当它取消了
+        self.press = None;
+        self.hovered = true;
+        self.point_at(event.position);
+        self.aim(area, Instant::now(), cx);
+
         let x = f32::from(event.position.x);
-        let (_, layout) = self.layout(f32::from(window.viewport_size().width));
-        let centers = layout::centers(&self.presence());
-        self.press = layout.hit(x).map(|index| {
-            let item = &self.items[index];
-            let (center, _) = layout.icon(centers[index] + item.shift.value());
-            Press {
-                app: item.app.id.clone(),
-                x,
-                since: Instant::now(),
-                grab: center - x,
-                drag: None,
-            }
+        let grab = match &self.hot {
+            Some(Target::App(app)) => self.index(app).map(|index| {
+                let place = layout::centers(&self.presence())[index];
+                let shift = self.items[index].shift.value();
+                self.layout(width).1.icon(place + shift).0 - x
+            }),
+            _ => None,
+        };
+        self.press = Some(Press {
+            button: event.button,
+            target: self.hot.clone(),
+            x,
+            since: Instant::now(),
+            grab: grab.unwrap_or_default(),
+            drag: None,
         });
+        self.bubble.dismiss();
+        if let Some(Target::Tray(icon)) = self.hot
+            && let Some(button) = tray_button(event.button)
+        {
+            // 连着点的第二下、第四下……算双击，和系统一样
+            let input = if event.click_count.is_multiple_of(2) {
+                TrayInput::Double(button)
+            } else {
+                TrayInput::Down(button)
+            };
+            self.tell(icon, input, width);
+        }
         cx.notify();
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        self.released_at(event.position.x, window);
+        let held = self.press.as_ref().map(|press| press.button);
+        if held != Some(event.button) {
+            return;
+        }
+        let area = window.viewport_size();
+        let width = f32::from(area.width);
+        // 甩得快的时候最后一段移动还没画过，先按松手的位置换好位
+        self.point_at(event.position);
+        self.carry(width, FIRST_FRAME);
+        let over = self.target(event.position, area);
         let Some(press) = self.press.take() else {
             return;
         };
         if self.drop_icon(&press) {
             return;
         }
+        let inside = self.inside(event.position, area);
         let clicked = if press.drag.is_some() {
-            press.since.elapsed() < QUICK_CLICK
+            inside && press.since.elapsed() < QUICK_CLICK
         } else {
-            let hit = self.hit(event.position.x, window);
-            hit.is_some_and(|item| item.app.id == press.app)
+            over == press.target
         };
-        let item = self.index(&press.app).map(|index| &self.items[index]);
-        let Some(item) = item.filter(|_| clicked) else {
+        match (press.target, press.button) {
+            (Some(Target::Tray(icon)), button) => {
+                if let Some(button) = tray_button(button).filter(|_| clicked) {
+                    self.tell(icon, TrayInput::Up(button), width);
+                }
+            }
+            (Some(Target::Start), MouseButton::Right) => {
+                if clicked {
+                    self.system.open(Panel::PowerUser);
+                }
+            }
+            (_, MouseButton::Right) => {
+                if inside {
+                    self.shell.show_menu();
+                }
+            }
+            (Some(target), MouseButton::Left) if clicked => self.click(&target),
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, target: &Target) {
+        match target {
+            Target::Start => self.system.open(Panel::Start),
+            Target::App(app) => self.click_app(app),
+            Target::Arrow => {
+                self.tail.toggle();
+                self.toggled = Some(self.pointer);
+            }
+            Target::Status => self.system.open(Panel::QuickSettings),
+            Target::Clock => self.system.open(Panel::Notifications),
+            // 按下和松开已经分别转给了它的主人
+            Target::Tray(_) => {}
+        }
+    }
+
+    fn click_app(&self, app: &str) {
+        let Some(item) = self.index(app).map(|index| &self.items[index]) else {
             return;
         };
         let action = click_action(&item.app.windows, self.foreground);
-        log::debug!("点击 {}：{action:?}", item.app.id);
+        log::debug!("点击 {app}：{action:?}");
         match action {
             Some(Click::Activate(window)) => self.shell.activate(window),
             Some(Click::Minimize(window)) => self.shell.minimize(window),
@@ -472,7 +745,9 @@ impl DockView {
         let gone = |item: &mut Item| item.presence.target() == 0.0 && item.presence.value() == 0.0;
         for item in self.items.extract_if(.., gone) {
             self.retired.extend(item.app.icons.into_values());
+            self.retired.extend(item.badge.into_images());
         }
+        self.tail.sweep(&mut self.retired);
         for icon in self.retired.drain(..) {
             if let Err(error) = window.drop_image(icon) {
                 log::warn!("释放图标失败：{error}");
@@ -480,57 +755,113 @@ impl DockView {
         }
     }
 
-    fn scene(&self, width: f32, height: f32, dark: bool) -> (Layout, Vec<Sprite>) {
-        let (metrics, layout) = self.layout(width);
+    fn paint(&self, area: Size<Pixels>, palette: Palette, window: &mut Window, cx: &mut Gpui) {
+        let (metrics, layout) = self.layout(f32::from(area.width));
+        let height = f32::from(area.height);
+        let bar = metrics.bar_height();
+        for (x, strength) in &layout.dividers {
+            paint::divider(
+                *x,
+                height - bar * 0.5,
+                metrics.zoom,
+                *strength,
+                palette,
+                window,
+            );
+        }
+        self.paint_start(&layout, metrics, height, palette, window);
+        self.paint_apps(&layout, metrics, height, palette, window, cx);
+        self.tail
+            .paint(&layout, metrics, height, palette, window, cx);
+        self.bubble.paint(height - bar, palette, window, cx);
+    }
+
+    /// 指着和按着图标时的静态高亮，只在关掉动画时用：平时靠放大和缩小就看得出来。
+    fn highlight(&self, target: &Target) -> f32 {
+        if self.plays || self.hot.as_ref() != Some(target) {
+            0.0
+        } else if self.press.is_some() {
+            0.18
+        } else {
+            0.1
+        }
+    }
+
+    fn paint_start(
+        &self,
+        layout: &Layout,
+        metrics: Metrics,
+        height: f32,
+        palette: Palette,
+        window: &mut Window,
+    ) {
+        let (center, scale) = layout.icon(layout.start);
+        let side = metrics.icon * scale;
+        let center = point(px(center), px(metrics.baseline(height) - side * 0.5));
+        let tint = self
+            .highlight(&Target::Start)
+            .max(0.14 * self.start.open.value());
+        paint::plate(
+            center,
+            side,
+            metrics.zoom,
+            palette.ink.opacity(tint),
+            window,
+        );
+        glyphs::logo(center, side * self.start.press.value(), palette, window);
+    }
+
+    fn paint_apps(
+        &self,
+        layout: &Layout,
+        metrics: Metrics,
+        height: f32,
+        palette: Palette,
+        window: &mut Window,
+        cx: &mut Gpui,
+    ) {
         let icon_px = icon_px(&self.config, self.scale);
-        let hit = (self.hovered && !self.plays)
-            .then(|| layout.hit(self.pointer))
-            .flatten();
         let centers = layout::centers(&self.presence());
-        let mut sprites: Vec<(bool, Sprite)> = self
-            .items
-            .iter()
-            .zip(centers)
-            .enumerate()
-            .map(|(index, (item, place))| {
-                let presence = item.presence.value();
-                let (center, scale) = layout.icon(place + item.shift.value());
-                let side = metrics.icon * scale * item.press.value();
-                // 出现时从底板下沿升上来，离开时沉下去，出界部分由底板边缘裁掉
-                let baseline = metrics.baseline(height);
-                let sunk = (1.0 - presence) * (height - baseline + side);
-                // 按压时以图标中心收缩，其余时候以底边为准放大
-                let bottom =
-                    baseline + sunk - metrics.icon * scale * (1.0 - item.press.value()) * 0.5;
-                let active = item.active.value();
-                let ink = if dark { white() } else { gpui::black() };
-                let sprite = Sprite {
-                    image: item.app.icon(icon_px).cloned(),
-                    left: center - side * 0.5,
-                    top: bottom - side,
-                    side,
-                    highlight: (hit == Some(index)).then(|| ink.opacity(0.1)),
-                    indicator: Indicator {
-                        center: point(px(center), px(metrics.indicator_y(height) + sunk)),
-                        width: 5.0 + 11.0 * active,
-                        color: ink.opacity(0.45 + 0.45 * active),
-                        halo: if dark { gpui::black() } else { white() }.opacity(0.35),
-                    },
-                };
-                (self.lifted.as_ref() == Some(&item.app.id), sprite)
-            })
-            .collect();
-        sprites.sort_by_key(|(lifted, _)| *lifted);
-        let sprites = sprites.into_iter().map(|(_, sprite)| sprite).collect();
-        (layout, sprites)
+        let mut items: Vec<(&Item, f32)> = self.items.iter().zip(centers).collect();
+        items.sort_by_key(|(item, _)| self.lifted.as_ref() == Some(&item.app.id));
+        for (item, place) in items {
+            let (center, scale) = layout.icon(place + item.shift.value());
+            let whole = metrics.icon * scale;
+            let side = whole * item.press.value();
+            // 出现时从底板下沿升上来，离开时沉下去，出界部分由底板边缘裁掉
+            let baseline = metrics.baseline(height);
+            let sunk = (1.0 - item.presence.value()) * (height - baseline + side);
+            // 按压时以图标中心收缩，其余时候以底边为准放大
+            let center = point(px(center), px(baseline + sunk - whole * 0.5));
+            let bounds = paint::square(center, side);
+
+            let alert = palette.alert().opacity(item.alert.level());
+            let highlight = self.highlight(&Target::App(item.app.id.clone()));
+            for color in [alert, palette.ink.opacity(highlight)] {
+                paint::plate(center, whole, metrics.zoom, color, window);
+            }
+
+            let image = item.app.icon(icon_px);
+            paint::picture(image, bounds, 1.0, window, cx);
+            paint::badge(&item.badge, bounds, metrics.zoom, palette, window, cx);
+            let y = metrics.indicator_y(height) + sunk;
+            let active = item.active.value();
+            paint::indicator(
+                point(center.x, px(y)),
+                active,
+                metrics.zoom,
+                palette,
+                window,
+            );
+        }
     }
 }
 
 impl Render for DockView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
-        if self.advance(Instant::now(), width) {
+        let area = window.viewport_size();
+        self.tail.measure(window);
+        if self.advance(Instant::now(), area, cx) {
             window.request_animation_frame();
         }
         self.sweep(window);
@@ -539,8 +870,7 @@ impl Render for DockView {
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        let (layout, sprites) = self.scene(width, height, dark);
-        let metrics = self.metrics();
+        let (metrics, layout) = self.layout(f32::from(area.width));
         if let Some(layers) = &self.layers {
             layers.set_theme(self.config.dock.backdrop, dark);
             layers.place_plate(
@@ -552,43 +882,37 @@ impl Render for DockView {
             );
         }
 
+        let view = cx.entity();
         let moved = cx.listener(Self::mouse_moved);
-        div()
-            .id("dock")
-            .size_full()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                    this.released_at(event.position.x, window);
-                    this.let_go();
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.shell.show_menu()),
-            )
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window, _| {
-                        // 拖动时指针会离开窗口，元素自己的 `on_mouse_move` 收不到
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase.capture() {
-                                moved(event, window, cx);
-                            }
-                        });
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            for sprite in &sprites {
-                                sprite.paint(window);
-                            }
-                        });
-                    },
-                )
-                .size_full(),
-            )
+        let pressed = cx.listener(Self::mouse_down);
+        let released = cx.listener(Self::mouse_up);
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                // 拖动时指针会离开窗口，元素自己的监听收不到，所以直接挂在窗口上
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        moved(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase.capture() {
+                        pressed(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() {
+                        released(event, window, cx);
+                    }
+                });
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    view.update(cx, |view, cx| {
+                        view.paint(bounds.size, Palette::new(dark), window, cx);
+                    });
+                });
+            },
+        )
+        .size_full()
     }
 }
 
@@ -596,11 +920,12 @@ pub fn metrics(config: &Config) -> Metrics {
     Metrics {
         icon: config.dock.icon_size,
         magnify: config.animation.magnify,
+        zoom: 1.0,
     }
 }
 
 /// 图标贴图的边长。取静止尺寸的两倍：gpui 的图集没有 mipmap，缩小超过一半会有锯齿；
-/// 两倍又正好给 [`Sprite::paint`] 的亚像素裁剪留出精度。
+/// 两倍又正好给 [`paint::picture`] 的亚像素裁剪留出精度。
 pub fn icon_px(config: &Config, scale: f32) -> u32 {
     (config.dock.icon_size * scale * 2.0).round() as u32
 }
@@ -626,86 +951,14 @@ fn click_action(windows: &[isize], foreground: isize) -> Option<Click> {
     })
 }
 
-struct Sprite {
-    image: Option<Arc<RenderImage>>,
-    left: f32,
-    top: f32,
-    side: f32,
-    highlight: Option<Hsla>,
-    indicator: Indicator,
-}
-
-struct Indicator {
-    center: gpui::Point<Pixels>,
-    width: f32,
-    color: Hsla,
-    /// 反色的描边：玻璃很透，背后和指示条一样深浅时靠它看清
-    halo: Hsla,
-}
-
-impl Sprite {
-    fn paint(&self, window: &mut Window) {
-        let whole = Bounds::new(
-            point(px(self.left), px(self.top)),
-            size(px(self.side), px(self.side)),
-        );
-        if let Some(color) = self.highlight {
-            fill(whole.dilate(px(3.0)), 6.0, color, window);
-        }
-        match &self.image {
-            Some(image) => {
-                // gpui 会把贴图的边吸附到整数像素，慢速移动时一格一格地跳。只画完整覆盖的像素，
-                // 让它去裁贴图，位移就有半个像素的精度
-                let visible = inner_pixels(whole, window.scale_factor());
-                let painted =
-                    window.paint_image(visible, whole, 0.0.into(), image.clone(), 0, false);
-                if let Err(error) = painted {
-                    log::error!("画图标失败：{error}");
-                }
-            }
-            None => fill(
-                whole.dilate(px(-4.0)),
-                8.0,
-                gpui::opaque_grey(0.5, 0.6),
-                window,
-            ),
-        }
-        let height = 3.0;
-        let Indicator {
-            center,
-            width,
-            color,
-            halo,
-        } = self.indicator;
-        let bar = Bounds::new(
-            point(center.x - px(width * 0.5), center.y - px(height * 0.5)),
-            size(px(width), px(height)),
-        );
-        fill(bar.dilate(px(1.0)), height * 0.5 + 1.0, halo, window);
-        fill(bar, height * 0.5, color, window);
+/// 托盘图标只理会这三个键。
+fn tray_button(button: MouseButton) -> Option<Button> {
+    match button {
+        MouseButton::Left => Some(Button::Left),
+        MouseButton::Right => Some(Button::Right),
+        MouseButton::Middle => Some(Button::Middle),
+        MouseButton::Navigate(_) => None,
     }
-}
-
-fn fill(bounds: Bounds<Pixels>, radius: f32, color: Hsla, window: &mut Window) {
-    window.paint_quad(quad(
-        bounds,
-        px(radius),
-        color,
-        px(0.0),
-        transparent_black(),
-        BorderStyle::default(),
-    ));
-}
-
-/// 完全落在 `bounds` 里的设备像素组成的矩形。
-fn inner_pixels(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
-    // 容差吸收浮点误差，让本来就对齐的边保持原样
-    let inward = |v: Pixels| px((f32::from(v) * scale - 0.01).ceil() / scale);
-    let outward = |v: Pixels| px((f32::from(v) * scale + 0.01).floor() / scale);
-    Bounds::from_corners(
-        point(inward(bounds.left()), inward(bounds.top())),
-        point(outward(bounds.right()), outward(bounds.bottom())),
-    )
 }
 
 /// 帧间隔统计，`MINI_DOCK_STATS=1` 时打开：每段动画结束后往日志里写一行。
@@ -771,22 +1024,5 @@ mod tests {
         }
         visited.sort_unstable();
         assert_eq!(visited, [1, 2, 3]);
-    }
-
-    #[test]
-    fn 对齐的边不被裁掉() {
-        let bounds = Bounds::new(point(px(8.0), px(4.0)), size(px(40.0), px(40.0)));
-        assert_eq!(inner_pixels(bounds, 1.0), bounds);
-        assert_eq!(inner_pixels(bounds, 1.25), bounds);
-    }
-
-    #[test]
-    fn 不对齐的边向内收() {
-        let bounds = Bounds::new(point(px(8.3), px(4.6)), size(px(40.0), px(40.0)));
-        let inner = inner_pixels(bounds, 1.0);
-        assert_eq!(inner.left(), px(9.0));
-        assert_eq!(inner.right(), px(48.0));
-        assert_eq!(inner.top(), px(5.0));
-        assert_eq!(inner.bottom(), px(44.0));
     }
 }

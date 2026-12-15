@@ -435,11 +435,13 @@ impl Docks {
 fn window_frame(monitor: &Monitor, config: &Config) -> Frame {
     let metrics = dock::metrics(config);
     let bottom = monitor.work.bottom - (config.dock.gap * monitor.scale).round() as i32;
+    let above = |height: f32| bottom - (height * monitor.scale).round() as i32;
     let icons = RECT {
         left: monitor.work.left,
         right: monitor.work.right,
-        top: bottom - (metrics.surface_height() * monitor.scale).round() as i32,
+        top: above(metrics.surface_height()),
         bottom,
     };
-    Frame::new(icons, monitor.work, monitor.scale)
+    let bar = above(metrics.bar_height());
+    Frame::new(icons, bar, monitor.work, monitor.scale)
 }

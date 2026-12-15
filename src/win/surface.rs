@@ -57,13 +57,14 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// 玻璃窗口比图标层大一圈，放得下投影，但不伸出工作区底边，免得盖到系统任务栏上。
-    pub fn new(icons: RECT, work: RECT, scale: f32) -> Self {
+    /// `bar` 是底板的上沿。玻璃窗口比底板大一圈，放得下投影，但不伸出工作区底边，免得盖到系统任务栏上。
+    /// 图标层上方留给提示气泡的地方用不着玻璃：窗口越高，要处理的背景越多。
+    pub fn new(icons: RECT, bar: i32, work: RECT, scale: f32) -> Self {
         let spread = (glass::SPREAD * scale).ceil() as i32;
         Self {
             icons,
             glass: RECT {
-                top: icons.top - spread,
+                top: bar - spread,
                 bottom: (icons.bottom + spread).min(work.bottom),
                 ..icons
             },
@@ -184,20 +185,23 @@ impl Layers {
         self.shared.hovered.get()
     }
 
-    /// 让底板和玻璃贴合图标：参数是图标层窗口内的逻辑坐标。
-    ///
-    /// 不动图标层，可以在 gpui 渲染时调用。
-    pub fn place_plate(&self, left: f32, right: f32, height: f32, radius: f32, scale: f32) {
-        let Frame {
-            icons: frame,
-            glass,
-        } = self.shared.frame.get();
-        let rect = RECT {
+    /// 底板上从 `left` 到 `right`（图标层窗口内的逻辑坐标）的一段，在屏幕上的物理像素。
+    pub fn on_screen(&self, left: f32, right: f32, height: f32, scale: f32) -> RECT {
+        let frame = self.shared.frame.get().icons;
+        RECT {
             left: frame.left + (left * scale).round() as i32,
             right: frame.left + (right * scale).round() as i32,
             top: frame.bottom - (height * scale).round() as i32,
             bottom: frame.bottom,
-        };
+        }
+    }
+
+    /// 让底板和玻璃贴合图标：参数是图标层窗口内的逻辑坐标。
+    ///
+    /// 不动图标层，可以在 gpui 渲染时调用。
+    pub fn place_plate(&self, left: f32, right: f32, height: f32, radius: f32, scale: f32) {
+        let glass = self.shared.frame.get().glass;
+        let rect = self.on_screen(left, right, height, scale);
         let radius = (radius * scale).round() as i32;
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         if let Err(error) = self.glass.place(glass, rect, radius) {
@@ -340,7 +344,7 @@ impl Shared {
             MapWindowPoints(Some(self.plate.get()), Some(self.surface), &mut point);
             let position = pack(point[0]);
             // 触屏点击没有先移动，补一个，放大的中心才对得上
-            if message != WM_MOUSEMOVE {
+            if matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 let _ = PostMessageW(Some(self.surface), WM_MOUSEMOVE, WPARAM(0), position);
             }
             let _ = PostMessageW(Some(self.surface), message, wparam, position);
@@ -395,7 +399,10 @@ extern "system" fn plate_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: 
         match message {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            // 松开通常由捕获了鼠标的图标层直接收到。同时按着两个键时，先松开的那个会连捕获一起
+            // 放掉，后松开的就落到底板上
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP
+            | WM_RBUTTONUP | WM_MBUTTONUP => {
                 shared.forward(message, wparam, lparam);
                 return LRESULT(0);
             }
@@ -444,7 +451,7 @@ extern "system" fn surface_proc(
             WM_MOUSELEAVE if (*shared).hovered.get() => return LRESULT(0),
             // 收到按下就说明鼠标在 dock 上。底板的离开消息可能抢先一步，这里以按下为准，
             // 否则下一帧会当成鼠标已离开而丢掉这次点击
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN => (*shared).hovered.set(true),
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => (*shared).hovered.set(true),
             // 松开或捕获被抢走：底板的离开通知可能已经在按住期间用掉，重新登记
             WM_CAPTURECHANGED => track_leave((*shared).plate.get()),
             _ => {}

@@ -1,7 +1,8 @@
 //! 动效参数与弹簧。
 //!
 //! dock 每天要用上百次，所以：悬停放大 1:1 跟手，点击立即生效不等动画，常用动作不带回弹。
-//! 只有少见的“新图标出现”留一点点过冲。
+//! 只有少见的“新图标、新角标出现”留一点点过冲。内容本身的变化（时间、电量、托盘图标换了样子）直接换，
+//! 不做动画：那是用来读的，不该为了好看而晃动。
 //!
 //! 弹簧由本模块自己推进，不经过 gpui 的 `App::reduce_motion`，因此播不播只由
 //! [`crate::config::AnimationMode`] 决定。
@@ -23,7 +24,7 @@ pub const HOVER_IN: Token = Token::new(0.20, 1.0);
 pub const HOVER_OUT: Token = Token::new(0.26, 1.0);
 /// 按下与松开
 pub const PRESS: Token = Token::new(0.14, 1.0);
-/// 新图标出现：低频，允许约 1% 的过冲
+/// 新图标、新角标出现：低频，允许约 1% 的过冲
 pub const ENTER: Token = Token::new(0.36, 0.82);
 /// 图标离开：比出现快
 pub const EXIT: Token = Token::new(0.24, 1.0);
@@ -31,9 +32,21 @@ pub const EXIT: Token = Token::new(0.24, 1.0);
 pub const SHIFT: Token = Token::new(0.26, 1.0);
 /// 指示条在窗口之间切换
 pub const INDICATOR: Token = Token::new(0.24, 1.0);
+/// 右侧小按钮的底色随指针亮起和熄灭：指针扫过一排图标时不能拖出尾巴
+pub const TINT: Token = Token::new(0.12, 1.0);
+/// 托盘展开和收起
+pub const UNROLL: Token = Token::new(0.24, 1.0);
+/// 角标换了一张，新旧交叉淡化
+pub const SWAP: Token = Token::new(0.18, 1.0);
+/// 请求注意的底色一明一暗
+pub const BLINK: Token = Token::new(0.34, 1.0);
+/// 提示气泡浮现和消失
+pub const BUBBLE: Token = Token::new(0.15, 1.0);
 
 /// 按下时图标缩到多小
 pub const PRESSED_SCALE: f32 = 0.94;
+/// 右侧的小图标按下时缩到多小。它们本来就小，缩得和大图标一样看不出来
+pub const PRESSED_DETAIL: f32 = 0.86;
 
 impl Token {
     const fn new(response: f32, damping: f32) -> Self {
@@ -157,7 +170,9 @@ mod tests {
 
     #[test]
     fn 高频动作无回弹且够快() {
-        for token in [HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR] {
+        for token in [
+            HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR, TINT, UNROLL, SWAP, BUBBLE,
+        ] {
             let mut spring = Spring::at(0.0);
             spring.set_target(1.0);
             let (frames, peak) = run(&mut spring, token);
