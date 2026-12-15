@@ -24,7 +24,7 @@ use gpui::{
 use windows::Win32::Foundation::RECT;
 
 use config::{Config, Monitors};
-use dock::DockView;
+use dock::{DockView, SINK_LIMIT};
 use order::Order;
 use settings::SettingsView;
 use win::{
@@ -35,6 +35,9 @@ use win::{
     taskbar::Taskbar,
     tray::{Marks, Tray, TrayIcon},
 };
+
+/// 刚启动时最多等这么久就让 dock 升上来，见 [`Docks::ready`]
+const PATIENCE: Duration = Duration::from_millis(800);
 
 fn main() -> Result<()> {
     let dir = config::dir()?;
@@ -84,13 +87,16 @@ fn main() -> Result<()> {
                     marks: Marks::new(),
                     status: Status::default(),
                     start_menu: false,
+                    ready: false,
                     fullscreen: Vec::new(),
                     open: Vec::new(),
                     settings: None,
                 };
                 docks.rebuild(cx);
-                docks.run(inbox, cx).await;
+                docks.remind(PATIENCE, Event::Waited, cx);
+                docks.run(&inbox, cx).await;
                 docks.save();
+                docks.leave(&inbox, cx).await;
                 docks.close(cx);
                 cx.update(|cx| cx.quit());
             })
@@ -132,18 +138,22 @@ struct Docks {
     marks: Marks,
     status: Status,
     start_menu: bool,
+    /// 第一批应用、托盘图标和系统状态到齐了，或者等够了。在这之前 dock 留在屏幕外：早早升上来的话，
+    /// 途中会忽然变宽
+    ready: bool,
     fullscreen: Vec<isize>,
     open: Vec<(Monitor, WindowHandle<DockView>)>,
     settings: Option<WindowHandle<gpui::component::Root>>,
 }
 
 impl Docks {
-    async fn run(&mut self, inbox: Receiver<Event>, cx: &AsyncApp) {
+    async fn run(&mut self, inbox: &Receiver<Event>, cx: &AsyncApp) {
         while let Ok(event) = inbox.recv_async().await {
             match event {
                 Event::Apps(apps) => {
                     self.apps = apps;
                     self.show_apps(cx);
+                    self.get_ready(false, cx);
                 }
                 Event::Reordered { apps, moved } => {
                     self.order.record(&apps, &moved);
@@ -157,11 +167,12 @@ impl Docks {
                 }
                 Event::Fullscreen(monitors) => {
                     self.fullscreen = monitors;
-                    self.update_visibility(cx);
+                    self.update_visibility(true, cx);
                 }
                 Event::Tray(icons) => {
                     self.tray_icons = icons;
                     self.each(cx, |view, docks, cx| view.set_tray(&docks.tray_icons, cx));
+                    self.get_ready(false, cx);
                 }
                 Event::Marks(marks) => {
                     self.marks = marks;
@@ -170,6 +181,7 @@ impl Docks {
                 Event::Status(status) => {
                     self.status = status;
                     self.each(cx, |view, docks, cx| view.set_status(&docks.status, cx));
+                    self.get_ready(false, cx);
                 }
                 Event::StartMenu(open) => {
                     self.start_menu = open;
@@ -178,6 +190,8 @@ impl Docks {
                     });
                 }
                 Event::Redraw => self.each(cx, |_, _, cx| cx.notify()),
+                Event::Waited => self.get_ready(true, cx),
+                Event::Sunk => _ = self.hide_gone(cx),
                 Event::Relayout => {
                     // 一次改动会从每块底板各来一份通知，等系统摆完再处理，并去掉多余的
                     cx.background_executor()
@@ -225,12 +239,18 @@ impl Docks {
 
         // 停手一会儿再落盘和重取图标
         self.revision += 1;
-        let (revision, events) = (self.revision, self.events.clone());
-        let pause = cx.background_executor().timer(Duration::from_millis(300));
+        let settled = Event::Settled(self.revision);
+        self.remind(Duration::from_millis(300), settled, cx);
+    }
+
+    /// 过一会儿给自己发一个事件。
+    fn remind(&self, after: Duration, event: Event, cx: &AsyncApp) {
+        let events = self.events.clone();
+        let pause = cx.background_executor().timer(after);
         cx.background_executor()
             .spawn(async move {
                 pause.await;
-                let _ = events.send(Event::Settled(revision));
+                let _ = events.send(event);
             })
             .detach();
     }
@@ -355,7 +375,8 @@ impl Docks {
                 view.set_apps(&docks.apps, cx);
             }
         });
-        self.update_visibility(cx);
+        // 换屏幕时本来就在的直接就位，不重新升上来
+        self.update_visibility(false, cx);
         self.request_icons();
     }
 
@@ -424,24 +445,78 @@ impl Docks {
         })
     }
 
-    fn update_visibility(&self, cx: &AsyncApp) {
-        for (monitor, layers) in self.layers(cx) {
-            layers.set_visible(!self.fullscreen.contains(&monitor.handle));
+    /// 头一次让 dock 出现。`waited` 为真时不管东西有没有到齐。
+    fn get_ready(&mut self, waited: bool, cx: &AsyncApp) {
+        let missing =
+            self.apps.is_empty() || self.tray_icons.is_empty() || self.status == Status::default();
+        if !self.ready && (waited || !missing) {
+            self.ready = true;
+            self.update_visibility(true, cx);
         }
+    }
+
+    /// 给全屏程序让位，或者回来。`animate` 为真时从屏幕底边滑进滑出，为假时直接就位。
+    fn update_visibility(&self, animate: bool, cx: &AsyncApp) {
+        let visible = |monitor: &Monitor| self.ready && !self.fullscreen.contains(&monitor.handle);
+        cx.update(|cx| {
+            for (monitor, window) in &self.open {
+                let updated = window.update(cx, |view, _, cx| {
+                    view.set_visible(visible(monitor), animate, cx);
+                });
+                if let Err(error) = updated {
+                    log::error!("更新 dock 失败：{error:#}");
+                }
+            }
+        });
+        for (monitor, layers) in self.layers(cx) {
+            if visible(&monitor) {
+                layers.show();
+            } else {
+                layers.release_mouse();
+            }
+        }
+        if !self.hide_gone(cx) {
+            let limit = SINK_LIMIT.div_f32(self.config.animation.speed);
+            self.remind(limit, Event::Sunk, cx);
+        }
+    }
+
+    /// 滑出屏幕的窗口真正藏起来，之后不再出帧。返回是不是都藏好了。
+    fn hide_gone(&self, cx: &AsyncApp) -> bool {
+        let leaving: Vec<(bool, LayersHandle)> = cx.update(|cx| {
+            let views = self.open.iter().filter_map(|(_, window)| {
+                let leaving = window.update(cx, |view, _, _| {
+                    let gone = view.gone()?;
+                    Some((gone, view.layers()?.handle()))
+                });
+                leaving.ok()?
+            });
+            views.collect()
+        });
+        for (_, layers) in leaving.iter().filter(|(gone, _)| *gone) {
+            layers.hide();
+        }
+        leaving.iter().all(|(gone, _)| *gone)
+    }
+
+    /// 退出前滑出屏幕。原生任务栏不等它，先回来。
+    async fn leave(&mut self, inbox: &Receiver<Event>, cx: &AsyncApp) {
+        self.taskbar.set_hidden(false);
+        self.ready = false;
+        self.update_visibility(true, cx);
+        // 滑完了或者等够了都会来一份 `Sunk`
+        while !self.hide_gone(cx) && inbox.recv_async().await.is_ok() {}
     }
 }
 
-/// 图标层横贯工作区，底边离工作区底部 `gap`；玻璃窗口由它推算。
+/// 图标层横贯工作区，底边就是工作区的底边，dock 在里面往上 `gap`；玻璃窗口由它推算。
 fn window_frame(monitor: &Monitor, config: &Config) -> Frame {
     let metrics = dock::metrics(config);
     let bottom = monitor.work.bottom - (config.dock.gap * monitor.scale).round() as i32;
     let above = |height: f32| bottom - (height * monitor.scale).round() as i32;
     let icons = RECT {
-        left: monitor.work.left,
-        right: monitor.work.right,
         top: above(metrics.surface_height()),
-        bottom,
+        ..monitor.work
     };
-    let bar = above(metrics.bar_height());
-    Frame::new(icons, bar, monitor.work, monitor.scale)
+    Frame::new(icons, above(metrics.bar_height()), monitor.scale)
 }

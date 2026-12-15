@@ -7,7 +7,14 @@
 //! 弹簧由本模块自己推进，不经过 gpui 的 `App::reduce_motion`，因此播不播只由
 //! [`crate::config::AnimationMode`] 决定。
 
+use std::time::Duration;
+
 use gpui::{SpringConfig, SpringState};
+
+/// 停下来之后的第一帧没有上一帧可比，按 60Hz 起步
+pub const FIRST_FRAME: f32 = 1.0 / 60.0;
+/// 卡顿后单帧最多推进这么久，免得动画一步跳完
+const MAX_FRAME: f32 = 1.0 / 20.0;
 
 /// 弹簧参数，按“响应时间 + 阻尼比”描述，比刚度/阻尼直观。
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +49,10 @@ pub const SWAP: Token = Token::new(0.18, 1.0);
 pub const BLINK: Token = Token::new(0.34, 1.0);
 /// 提示气泡浮现和消失
 pub const BUBBLE: Token = Token::new(0.15, 1.0);
+/// dock 从屏幕底边升上来：刚启动，或者全屏程序退出了
+pub const RISE: Token = Token::new(0.36, 1.0);
+/// dock 让出屏幕：要在全屏画面出来之前走完，不留尾巴
+pub const SINK: Token = Token::new(0.18, 1.0);
 
 /// 按下时图标缩到多小
 pub const PRESSED_SCALE: f32 = 0.94;
@@ -66,6 +77,17 @@ pub struct Tick {
     pub dt: f32,
     /// 为假时所有弹簧直接到终点
     pub plays: bool,
+}
+
+impl Tick {
+    /// `elapsed` 是离上一帧多久，`speed` 是速度倍率。
+    pub fn after(elapsed: Option<Duration>, speed: f32, plays: bool) -> Self {
+        let dt = elapsed.map_or(FIRST_FRAME, |e| e.as_secs_f32().min(MAX_FRAME));
+        Self {
+            dt: dt * speed,
+            plays,
+        }
+    }
 }
 
 /// 一个可打断的标量动画：改目标时位置和速度都接得上，不会跳，也不会从头开始。
@@ -171,7 +193,8 @@ mod tests {
     #[test]
     fn 高频动作无回弹且够快() {
         for token in [
-            HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR, TINT, UNROLL, SWAP, BUBBLE,
+            HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR, TINT, UNROLL, SWAP, BUBBLE, RISE,
+            SINK,
         ] {
             let mut spring = Spring::at(0.0);
             spring.set_target(1.0);

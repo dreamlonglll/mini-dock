@@ -40,6 +40,13 @@ impl Metrics {
         (self.bar_height() + self.overhang().max(BUBBLE_SPACE)).ceil()
     }
 
+    /// 底板下沿离窗口底边多远。窗口一直伸到屏幕底边：平时留着 `gap`，`away` 从 0 到 1，整条连同投影一起
+    /// 滑到窗口下面去。取整到物理像素，图标、底板和玻璃才会走得一样远。
+    pub fn lift(&self, gap: f32, away: f32, shadow: f32, scale: f32) -> f32 {
+        let lift = gap - (gap + self.bar_height() + shadow) * away;
+        (lift * scale).round() / scale
+    }
+
     /// 图标放大后最多冒出底板多高，多留两像素
     pub fn overhang(&self) -> f32 {
         self.icon * (self.magnify - 1.0) + 2.0
@@ -493,6 +500,21 @@ mod tests {
                     ..METRICS
                 };
                 assert!(metrics.baseline(metrics.surface_height()) - icon * magnify >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn 滑出屏幕时整条连投影都出界() {
+        for (gap, scale) in [(0.0, 1.0), (8.0, 1.25), (64.0, 2.0)] {
+            let lift = |away| METRICS.lift(gap, away, 30.0, scale);
+            assert_eq!(lift(0.0), gap);
+            // 投影的上沿正好落到窗口底边
+            assert!((lift(1.0) + METRICS.bar_height() + 30.0).abs() <= 0.5 / scale);
+            for step in 1..=20 {
+                let (last, next) = (lift((step - 1) as f32 / 20.0), lift(step as f32 / 20.0));
+                assert!(next < last);
+                assert!((next * scale).fract().abs() < 1e-3, "{next}");
             }
         }
     }
