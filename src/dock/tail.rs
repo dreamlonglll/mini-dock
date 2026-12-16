@@ -433,7 +433,10 @@ impl Tail {
                         let center = snap(point(px(left + whole * 0.5), px(middle)), side, window);
                         let bounds = paint::square(center, side);
                         let alpha = presence.min(1.0) * shown;
-                        paint::picture(item.icon.image.as_ref(), bounds, alpha, window, cx);
+                        // 程序把图标设成空的，就该什么都看不见：有的程序靠这样来回切换让图标闪烁
+                        if let Some(image) = &item.icon.image {
+                            paint::picture(Some(image), bounds, alpha, window, cx);
+                        }
                     }
                     Cell::Status => {
                         let scale = unit * shrink(motion::PRESSED_SCALE);
