@@ -99,6 +99,13 @@ pub enum Event {
         app: String,
         icon: RECT,
     },
+    /// 鼠标在应用 `app` 的图标上停了一会儿，弹出它的窗口预览
+    Browse {
+        app: String,
+        icon: RECT,
+    },
+    /// 有这样的预览开着，该看看鼠标还在不在
+    Linger,
     /// 在屏幕上这个位置（物理像素）弹出右键菜单
     OpenMenu(POINT),
     /// 在窗口预览上右键点了窗口 `window`，在 `at` 弹出它的菜单

@@ -19,8 +19,8 @@ use std::{
 use flume::Sender;
 use gpui::{
     App as Gpui, Bounds, ContentMask, Context, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, Size, Styled as _, Window,
-    WindowAppearance, canvas, point, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, Size, Styled as _, Task,
+    Window, WindowAppearance, canvas, point, px,
 };
 use windows::Win32::Foundation::RECT;
 
@@ -51,6 +51,18 @@ const STILL: f32 = 4.0;
 const QUICK_CLICK: Duration = Duration::from_millis(250);
 /// 松手后最多带着这个速度归位（格/秒），再快会冲到邻居身上
 const MAX_RELEASE: f32 = 6.0;
+/// 已经开着别的应用的预览时，停这么久就换过来。不能为零：鼠标斜着走去预览的途中会擦过旁边的图标
+const WARM: Duration = Duration::from_millis(100);
+
+/// 从 dock 上弹出来、正开着的是什么。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Raised {
+    Menu,
+    /// 这个应用的窗口预览，是点出来的
+    Preview(String),
+    /// 同上，是鼠标停在图标上弹出来的。dock 照常跟着指针走
+    Browse(String),
+}
 
 pub struct DockView {
     shell: Shell,
@@ -89,8 +101,13 @@ pub struct DockView {
     drift: Spring,
     /// 右键菜单或窗口预览是从这里弹出来的。开着的时候放大停在原样，不跟着指针走，看得出是谁的
     held: Option<f32>,
-    /// 正展开着哪个应用的窗口预览
-    previewing: Option<String>,
+    raised: Option<Raised>,
+    /// 等着弹出指着的应用的预览，丢弃就是取消
+    linger: Option<Task<()>>,
+    /// 按过这个应用的图标，指针离开之前不再自己弹出预览：刚收起来的会马上又冒出来
+    spent: Option<String>,
+    /// 窗口的宽度，逻辑像素
+    width: f32,
     press: Option<Press>,
     /// 最近拖过的图标，画在最上面
     lifted: Option<String>,
@@ -207,7 +224,10 @@ impl DockView {
             magnify: Spring::at(0.0),
             drift: Spring::at(0.0),
             held: None,
-            previewing: None,
+            raised: None,
+            linger: None,
+            spent: None,
+            width: 0.0,
             press: None,
             lifted: None,
             last_frame: None,
@@ -300,13 +320,21 @@ impl DockView {
         self.press.is_some()
     }
 
-    /// 右键菜单或窗口预览是不是开着，而且是从这个 dock 上弹出来的。`previewing` 是展开着的应用。
-    pub fn set_flyout(&mut self, open: bool, previewing: Option<String>, cx: &mut Context<Self>) {
-        self.previewing = previewing;
-        if self.held.is_some() != open {
-            self.hold(open.then(|| f32::from(self.pointer.x)));
+    /// 从这个 dock 上弹出来、正开着的东西变了。
+    pub fn set_raised(&mut self, raised: Option<Raised>, cx: &mut Context<Self>) {
+        let held = matches!(raised, Some(Raised::Menu | Raised::Preview(_)));
+        if self.held.is_some() != held {
+            self.hold(held.then(|| f32::from(self.pointer.x)));
+        }
+        if self.raised != raised {
+            self.raised = raised;
             cx.notify();
         }
+    }
+
+    /// 指针是不是正在 `app` 的图标上。
+    pub fn points_at(&self, app: &str) -> bool {
+        matches!(&self.hot, Some(Target::App(hot)) if hot == app)
     }
 
     /// 换放大的中心，画面上从原来的地方滑过去。
@@ -457,6 +485,9 @@ impl DockView {
         if !self.hovered {
             self.let_go();
             self.toggled = None;
+            if self.held.is_none() {
+                self.spent = None;
+            }
         }
         let dragging = self
             .press
@@ -466,7 +497,13 @@ impl DockView {
         if self.held.is_none() {
             // 关掉动画时也不放大：位置变化本身就是动效，改用静态高亮。指针在右侧时同样不放大：那里的
             // 图标小，整条一动就点偏了
-            let expanded = self.hovered && self.plays && (dragging || !on_tail);
+            let expanded = if self.hovered {
+                dragging || !on_tail
+            } else {
+                // 指针去了它弹出的预览上，图标留着原样，看得出是谁的
+                matches!(self.raised, Some(Raised::Browse(_)))
+            };
+            let expanded = expanded && self.plays;
             self.magnify.set_target(if expanded { 1.0 } else { 0.0 });
         }
         let token = if self.magnify.target() == 1.0 {
@@ -560,6 +597,7 @@ impl DockView {
     /// 更新指针下的东西：告诉托盘图标的主人指针来了或者走了，换掉提示气泡的内容。
     fn aim(&mut self, area: Size<Pixels>, now: Instant, cx: &mut Context<Self>) {
         let width = f32::from(area.width);
+        self.width = width;
         let mut hot = self
             .hovered
             .then(|| self.target(self.pointer, area))
@@ -575,6 +613,10 @@ impl DockView {
             }
             if let Some(Target::Tray(icon)) = self.hot {
                 self.tell(icon, TrayInput::Enter, width);
+            }
+            self.linger = None;
+            if self.hot.is_some() && self.spent.as_ref().is_some_and(|app| !self.points_at(app)) {
+                self.spent = None;
             }
         }
         let tip = self.hot.as_ref().and_then(|target| self.tail.tip(target));
@@ -593,6 +635,39 @@ impl DockView {
             && let Some((left, right)) = self.part(target, width)
         {
             self.bubble.follow(tip, (left + right) * 0.5);
+        }
+    }
+
+    /// 鼠标动过了。指着应用的话，停一会儿就弹出它的预览。图标自己挪到鼠标下面的不算。
+    fn linger(&mut self, cx: &mut Context<Self>) {
+        let Some(Target::App(app)) = &self.hot else {
+            return;
+        };
+        if self.linger.is_some() || self.spent.as_ref() == Some(app) {
+            return;
+        }
+        let wait = match &self.raised {
+            Some(Raised::Browse(shown)) if shown == app => return,
+            Some(Raised::Browse(_)) => WARM,
+            _ => bubble::DELAY,
+        };
+        let app = app.clone();
+        self.linger = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(wait).await;
+            // 窗口可能已经关了
+            let _ = view.update(cx, |view, _| view.browse(app));
+        }));
+    }
+
+    fn browse(&self, app: String) {
+        // 已经按下去的，等松开再说
+        if self.press.is_some() || self.held.is_some() {
+            return;
+        }
+        let index = self.index(&app).filter(|_| self.points_at(&app));
+        if let Some(icon) = index.and_then(|index| self.icon_on_screen(index, self.width)) {
+            // 主循环退出后没人收，忽略
+            let _ = self.events.send(Event::Browse { app, icon });
         }
     }
 
@@ -662,6 +737,7 @@ impl DockView {
         {
             self.tell(icon, TrayInput::Move, f32::from(area.width));
         }
+        self.linger(cx);
         cx.notify();
     }
 
@@ -703,6 +779,8 @@ impl DockView {
             // 留着 `DRAG_THRESHOLD` 这点距离不补，图标才不会在拖起来的瞬间跳一下
             let grab = press.grab - DRAG_THRESHOLD.copysign(moved);
             press.drag = Some(Drag { grab, origin });
+            // 图标要走了，它的预览不能留在原地
+            let _ = self.events.send(Event::Pressed);
         }
     }
 
@@ -747,6 +825,11 @@ impl DockView {
         self.point_at(event.position);
         self.aim(area, Instant::now(), cx);
         self.bubble.dismiss();
+        self.linger = None;
+        self.spent = match &self.hot {
+            Some(Target::App(app)) => Some(app.clone()),
+            _ => None,
+        };
         cx.notify();
         // 开始按钮和托盘图标的右键另有用处
         if event.button == MouseButton::Right
@@ -760,9 +843,18 @@ impl DockView {
             self.hold(Some(f32::from(event.position.x)));
             return;
         }
-        let _ = self.events.send(Event::Pressed);
-        let dismisses =
-            matches!(&self.hot, Some(Target::App(app)) if self.previewing.as_ref() == Some(app));
+        let (dismisses, keeps) = match &self.raised {
+            Some(Raised::Preview(app)) => (self.points_at(app), false),
+            // 预览已经自己弹出来了，点下去只是把它留住
+            Some(Raised::Browse(app)) => {
+                let left = event.button == MouseButton::Left;
+                (false, left && self.points_at(app) && self.expands(app))
+            }
+            _ => (false, false),
+        };
+        if !keeps {
+            let _ = self.events.send(Event::Pressed);
+        }
 
         let x = f32::from(event.position.x);
         let grab = match &self.hot {
@@ -850,6 +942,13 @@ impl DockView {
             // 按下和松开已经分别转给了它的主人
             Target::Tray(_) => {}
         }
+    }
+
+    /// 点 `app` 的图标是不是会展开它的窗口。
+    fn expands(&self, app: &str) -> bool {
+        let item = self.index(app).map(|index| &self.items[index]);
+        let action = item.and_then(|item| click_action(&item.app.windows, self.foreground));
+        action == Some(Click::Expand)
     }
 
     fn click_app(&mut self, app: &str, width: f32) {

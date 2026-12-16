@@ -1,4 +1,4 @@
-//! 应用开着几个窗口时，点它的图标就在上方展开每个窗口的实时画面，点哪个切到哪个。
+//! 鼠标在应用的图标上停一会儿，或者它开着几个窗口时点一下图标，就在上方展开每个窗口的实时画面，点哪个切到哪个。
 //!
 //! 操作和系统任务栏的预览一样：指着卡片时右上角有关闭按钮，中键也能关，右键弹出窗口的菜单。关掉一个，其余的
 //! 滑过去补位，预览接着开着。
@@ -30,7 +30,7 @@ use crate::{
     win::{
         monitor::Monitor,
         shell::{self, Action, App, Event, Shell},
-        stage::Stage,
+        stage::{self, Stage},
         surface,
         tray::Marks,
     },
@@ -183,7 +183,7 @@ pub fn open(
     let waits = waits(&grid.slots, near);
     let cards = windows.iter().zip(waits).enumerate();
     let cards = cards.map(|(picture, (window, wait))| {
-        let mut entrance = Spring::at(0.0);
+        let mut entrance = Spring::at(if host.settled { 1.0 } else { 0.0 });
         entrance.set_target(1.0);
         Card {
             window: *window,
@@ -193,7 +193,7 @@ pub fn open(
             picture,
             touch: Touch::new(),
             close: Touch::new(),
-            wait,
+            wait: if host.settled { 0.0 } else { wait },
             entrance,
             shift: [Spring::at(0.0); 2],
             closing: None,
@@ -240,15 +240,11 @@ pub fn open(
     let stage = Stage::new(place.frame, &sources, PICTURE_RADIUS * scale)
         .inspect_err(|error| log::warn!("取不到窗口的画面，只显示标题：{error}"))
         .ok();
+    let pictures = stage.as_ref().map(Stage::window);
+    cx.update(|cx| window.update(cx, |view, _, _| view.stage = stage))?;
     let below = flyout::show(&window, &place, after, cx)?;
-    if let Some(stage) = stage {
-        stage.show(below);
-        cx.update(|cx| {
-            window.update(cx, |view, _, cx| {
-                view.stage = Some(stage);
-                cx.notify();
-            })
-        })?;
+    if let Some(pictures) = pictures {
+        stage::show(pictures, below);
     }
     Ok(window)
 }
@@ -266,6 +262,19 @@ impl Flyout for PreviewView {
 impl PreviewView {
     pub fn app(&self) -> &str {
         &self.app.id
+    }
+
+    /// 鼠标在屏幕上的 `at`（物理像素）算不算还在看。
+    pub fn reaches(&self, at: POINT) -> bool {
+        let physical = |v: Pixels| (f32::from(v) * self.monitor.scale).round() as i32;
+        let (home, panel) = (self.place.panel, self.grid.panel);
+        let panel = RECT {
+            left: home.left + physical(panel.left()),
+            top: home.top + physical(panel.top()),
+            right: home.left + physical(panel.right()),
+            bottom: home.top + physical(panel.bottom()),
+        };
+        reaches(at, panel, self.icon)
     }
 
     /// 应用的窗口变了：关掉的撤下来，其余的补位，一个都不剩就收起。新开的不管，下次展开再显示。
@@ -371,10 +380,13 @@ impl PreviewView {
         }
     }
 
-    /// 从卡片上弹出的菜单关了。前台没回到这里的话，说明用户点了别处，跟着收起来。
+    /// 从卡片上弹出的菜单关了。前台没回到这里的话，说明用户点了别处，跟着收起来。本来就没占着前台的，只看鼠标在不在。
     pub fn release(&mut self, window: &Window, cx: &mut Context<Self>) {
         const RETURN: Duration = Duration::from_millis(60);
         self.core.pinned = false;
+        if self.core.quiet {
+            return;
+        }
         cx.spawn_in(window, async move |view, cx| {
             cx.background_executor().timer(RETURN).await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -976,6 +988,21 @@ fn place(size: Size<Pixels>, icon: RECT, monitor: &Monitor) -> Place {
     Place::new(panel, monitor)
 }
 
+/// 鼠标在 `at` 算不算还在看 `panel`：在它上面，在图标上，或者正从图标走过来。
+fn reaches(at: POINT, panel: RECT, icon: RECT) -> bool {
+    let inside = |left: i32, top: i32, right: i32, bottom: i32| {
+        (left..right).contains(&at.x) && (top..bottom).contains(&at.y)
+    };
+    inside(panel.left, panel.top, panel.right, panel.bottom)
+        || inside(icon.left, icon.top, icon.right, icon.bottom)
+        || inside(
+            panel.left.min(icon.left),
+            panel.bottom,
+            panel.right.max(icon.right),
+            icon.top,
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,6 +1115,19 @@ mod tests {
         }
         let middle = place(size, icon(-1280), &MONITOR).panel;
         assert!((middle.left + middle.right - (-1280 + -1220)).abs() <= 1);
+    }
+
+    #[test]
+    fn 从图标走到面板的途中都算还在看() {
+        let icon = icon(-1280);
+        let panel = place(grid(&[WIDESCREEN; 2]).panel.size, icon, &MONITOR).panel;
+        let at = |x, y| reaches(POINT { x, y }, panel, icon);
+        assert!(at(panel.left, panel.top) && at(panel.right - 1, panel.bottom - 1));
+        assert!(at(-1250, panel.bottom) && at(-1250, icon.top - 1) && at(-1250, icon.bottom - 1));
+        // 斜着走去最边上的那张
+        assert!(at(panel.left, icon.top - 1));
+        assert!(!at(panel.left, icon.top) && !at(-1250, panel.top - 1));
+        assert!(!at(panel.right, panel.top) && !at(icon.right, icon.top));
     }
 
     #[test]

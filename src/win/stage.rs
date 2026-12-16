@@ -89,15 +89,9 @@ impl Stage {
         }
     }
 
-    /// 显示出来，压在 `below` 上面。不能在 gpui 的 update 里调用。
-    pub fn show(&self, below: HWND) {
-        // SAFETY: 两个窗口都属于本线程。归 below 所有，系统会一直让它待在 below 之上
-        unsafe {
-            SetWindowLongPtrW(self.window, GWLP_HWNDPARENT, below.0 as isize);
-            let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
-            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            let _ = SetWindowPos(self.window, Some(HWND_TOPMOST), 0, 0, 0, 0, keep);
-        }
+    /// 给 [`show`] 用。
+    pub fn window(&self) -> HWND {
+        self.window
     }
 
     /// 第 `index` 个窗口的画面取到了没有。
@@ -142,6 +136,17 @@ impl Stage {
     pub fn commit(&self) -> Result<()> {
         // SAFETY: 设备有效
         unsafe { self.device.Commit() }
+    }
+}
+
+/// 让 [`Stage`] 的窗口显示出来，压在 `below` 上面。不能在 gpui 的 update 里调用。
+pub fn show(window: HWND, below: HWND) {
+    // SAFETY: 两个窗口都属于本线程。归 below 所有，系统会一直让它待在 below 之上
+    unsafe {
+        SetWindowLongPtrW(window, GWLP_HWNDPARENT, below.0 as isize);
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, keep);
     }
 }
 

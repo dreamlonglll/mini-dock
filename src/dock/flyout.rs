@@ -1,6 +1,7 @@
 //! 从 dock 上弹出来的窗口共同的部分：右键菜单和窗口预览。
 //!
-//! 它们都占着前台，点别处、Esc 和切到别的窗口都立即生效，窗口只是留着淡出。
+//! 点出来的占着前台，点别处、Esc 和切到别的窗口都立即生效，窗口只是留着淡出。鼠标停在图标上弹出来的不动前台，由主循环
+//! 看着鼠标，走开了就收；这时再点一下图标，就当作是点出来的。
 
 use std::time::Instant;
 
@@ -35,6 +36,10 @@ pub struct Host<'a> {
     pub speed: f32,
     /// 被它顶替的那一个
     pub after: Option<Popup>,
+    /// 鼠标停在图标上弹出来的，不动前台
+    pub quiet: bool,
+    /// 一出来就在原位，不放动画：接连看几个应用时，每次都重放只会碍事
+    pub settled: bool,
     pub events: Sender<Event>,
 }
 
@@ -53,6 +58,8 @@ pub struct Core {
     last_frame: Option<Instant>,
     /// 从它上面又弹出了菜单，这期间前台在菜单那里，不能因此收起来
     pub pinned: bool,
+    /// 没占着前台，见 [`Host::quiet`]
+    pub quiet: bool,
     _activation: Subscription,
 }
 
@@ -68,7 +75,8 @@ impl Core {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let activation = cx.observe_window_activation(window, |view: &mut V, window, cx| {
-            if !window.is_window_active() && !view.core().pinned {
+            let core = view.core();
+            if !window.is_window_active() && !core.pinned && !core.quiet {
                 view.close(cx);
             }
         });
@@ -82,7 +90,7 @@ impl Core {
             let logical = |v: i32| px(v as f32 / host.monitor.scale);
             point(logical(x - frame.left), logical(y - frame.top))
         };
-        let mut shown = Spring::at(0.0);
+        let mut shown = Spring::at(if host.settled { 1.0 } else { 0.0 });
         shown.set_target(1.0);
         Self {
             events: host.events.clone(),
@@ -95,6 +103,7 @@ impl Core {
             shown,
             last_frame: None,
             pinned: false,
+            quiet: host.quiet,
             _activation: activation,
         }
     }
@@ -202,18 +211,20 @@ pub fn show<V: Flyout>(
     after: Option<Popup>,
     cx: &AsyncApp,
 ) -> Result<HWND> {
-    // 创建窗口时已经画过一帧，出现的动画从现在算起
-    let hwnd = cx.update(|cx| {
+    let (hwnd, quiet) = cx.update(|cx| {
         window.update(cx, |view, window, cx| {
             let core = view.core_mut();
-            core.shown.jump(0.0);
+            // 创建窗口时已经画过一帧，出现的动画从现在算起。一开始就在原位的没有动画
+            if core.shown.value() < 1.0 {
+                core.shown.jump(0.0);
+            }
             core.last_frame = None;
             cx.notify();
-            surface::hwnd(window)
+            (surface::hwnd(window), core.quiet)
         })
     })?;
     let hwnd = hwnd.context("取不到窗口句柄")?;
-    let popup = Popup::show(hwnd, place.frame, place.panel, after);
+    let popup = Popup::show(hwnd, place.frame, place.panel, after, quiet);
     cx.update(|cx| {
         window.update(cx, |view, window, _| match &popup {
             Ok(popup) => view.core_mut().popup = Some(*popup),
@@ -222,6 +233,23 @@ pub fn show<V: Flyout>(
     })?;
     popup?;
     Ok(hwnd)
+}
+
+/// 鼠标停在图标上弹出来的，从此当作点出来的：拿到前台，鼠标走开也不收。不能在 gpui 的 update 里调用。
+pub fn promote<V: Flyout>(window: &WindowHandle<V>, cx: &AsyncApp) -> Result<()> {
+    let popup = cx.update(|cx| window.read(cx).map(|view| view.core().popup))?;
+    let mut popup = popup.context("已经收起来了")?;
+    popup.take_foreground();
+    cx.update(|cx| {
+        window.update(cx, |view, _, _| {
+            let core = view.core_mut();
+            core.quiet = false;
+            // 拿前台的途中可能正好收起来了
+            if let Some(old) = &mut core.popup {
+                *old = popup;
+            }
+        })
+    })
 }
 
 /// 弹出来的是哪一种。可能已经关了。

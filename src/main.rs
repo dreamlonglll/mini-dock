@@ -22,10 +22,10 @@ use windows::Win32::Foundation::{POINT, RECT};
 
 use config::{Config, Monitors};
 use dock::{
-    DockView, SINK_LIMIT,
-    flyout::{Flyout as _, Host, Opened},
+    DockView, Raised, SINK_LIMIT,
+    flyout::{self, Flyout as _, Host, Opened},
     menu::{self, Item},
-    preview,
+    preview::{self, PreviewView},
 };
 use order::Order;
 use settings::SettingsView;
@@ -46,6 +46,9 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// 自动隐藏的 dock 出来之后，隔多久看一次鼠标还在不在。连着 [`MISSES`] 次不在就收回去：手抖滑出去一下不算
 const WATCH: Duration = Duration::from_millis(120);
 const MISSES: i32 = 3;
+/// 鼠标停在图标上弹出来的预览，同样这样看着。收得快一些，但要容得下鼠标从图标走到预览的途中绕出去一点
+const LINGER: Duration = Duration::from_millis(50);
+const STRAYS: u32 = 5;
 /// 不是鼠标叫出来的（刚启动、正在改设置），多留这么多次，让人看得清
 const SHOWCASE: i32 = 10;
 /// 刚启动时最多等这么久就让 dock 升上来，见 [`Docks::ready`]
@@ -111,6 +114,8 @@ fn main() -> Result<()> {
                     open: Vec::new(),
                     flyout: None,
                     submenu: None,
+                    lingering: false,
+                    strays: 0,
                     settings: None,
                 };
                 docks.rebuild(cx);
@@ -182,6 +187,10 @@ struct Docks {
     flyout: Option<(isize, Opened)>,
     /// 从窗口预览上弹出的菜单，可能已经关了
     submenu: Option<Opened>,
+    /// 已经排了一次 [`Event::Linger`]，还没处理到
+    lingering: bool,
+    /// 鼠标连着几次不在弹出来的预览上了
+    strays: u32,
     settings: Option<WindowHandle<gpui::component::Root>>,
 }
 
@@ -201,14 +210,20 @@ impl Docks {
                 }
                 Event::Foreground(window) => {
                     self.foreground = window;
-                    // 弹出来的窗口自己到前台不会报告，所以一定是切到了别处
-                    self.close_flyout(cx);
+                    // 弹出来的窗口自己到前台不会报告，所以一定是切到了别处。没占着前台的不受影响：在那上面关掉
+                    // 一个窗口，前台就会换
+                    if self.browsing(cx).is_none() {
+                        self.close_flyout(cx);
+                    }
                     self.each(cx, |view, docks, cx| {
                         view.set_foreground(docks.foreground, cx);
                     });
                 }
                 Event::Fullscreen(monitors) => {
                     self.fullscreen = monitors;
+                    if self.browsing(cx).is_some() {
+                        self.close_flyout(cx);
+                    }
                     self.update_visibility(true, cx);
                 }
                 Event::Tray(icons) => {
@@ -265,6 +280,16 @@ impl Docks {
                         log::error!("展开 {app} 的窗口失败：{error:#}");
                     }
                     self.hold_docks(cx);
+                }
+                Event::Browse { app, icon } => {
+                    if let Err(error) = self.browse(&app, icon, cx) {
+                        log::error!("弹出 {app} 的窗口失败：{error:#}");
+                    }
+                    self.hold_docks(cx);
+                }
+                Event::Linger => {
+                    self.lingering = false;
+                    self.check_browsing(cx);
                 }
                 Event::OpenMenu(at) => {
                     if let Err(error) = self.open_menu(at, cx) {
@@ -395,11 +420,87 @@ impl Docks {
         })
     }
 
-    /// 在图标 `icon` 上方展开应用 `id` 的各个窗口。
+    /// 点了应用 `id` 的图标 `icon`，在上方展开它的各个窗口。
     fn open_preview(&mut self, id: &str, icon: RECT, cx: &AsyncApp) -> Result<()> {
-        // 刚点下去就关得只剩一个了
-        let app = self.apps.iter().find(|app| app.id == id);
-        let Some(app) = app.filter(|app| app.windows.len() > 1).cloned() else {
+        if let Some((_, window, app)) = self.browsing(cx)
+            && app == id
+        {
+            return flyout::promote(&window, cx);
+        }
+        self.expand(id, icon, (false, false), cx)
+    }
+
+    /// 鼠标在应用 `id` 的图标 `icon` 上停了一会儿，弹出它的各个窗口，不动前台。
+    fn browse(&mut self, id: &str, icon: RECT, cx: &AsyncApp) -> Result<()> {
+        let browsing = self.browsing(cx).is_some();
+        // 点出来的不能被顶掉，从预览上弹出的菜单也是点出来的
+        let menu = self.submenu.as_ref().is_some_and(|menu| menu.is_open(cx));
+        if menu || !browsing && self.shown_flyout(cx).is_some() {
+            return Ok(());
+        }
+        self.expand(id, icon, (true, browsing), cx)?;
+        self.strays = 0;
+        self.linger(cx);
+        Ok(())
+    }
+
+    /// 正开着的、鼠标停在图标上弹出来的预览：在哪块屏幕上，是哪个应用的。
+    fn browsing(&self, cx: &AsyncApp) -> Option<(isize, WindowHandle<PreviewView>, String)> {
+        let Some((monitor, Opened::Preview(window))) = self.shown_flyout(cx) else {
+            return None;
+        };
+        let app = cx.update(|cx| {
+            let view = window.read(cx).ok()?;
+            view.core().quiet.then(|| view.app().to_owned())
+        })?;
+        Some((*monitor, *window, app))
+    }
+
+    fn linger(&mut self, cx: &AsyncApp) {
+        if !self.lingering {
+            self.lingering = true;
+            self.remind(LINGER, Event::Linger, cx);
+        }
+    }
+
+    /// 看看鼠标还在不在弹出来的预览或它的图标上，走开了就收。只在有这样的预览时才反复地看。
+    fn check_browsing(&mut self, cx: &AsyncApp) {
+        let Some((monitor, window, app)) = self.browsing(cx) else {
+            return;
+        };
+        let on_icon = self.open.iter().any(|(m, dock)| {
+            let points = cx.update(|cx| dock.read(cx).is_ok_and(|view| view.points_at(&app)));
+            m.handle == monitor && points
+        });
+        let at = edge::cursor();
+        let on_preview = cx.update(|cx| {
+            window.read(cx).is_ok_and(|view| {
+                // 菜单开着的时候，鼠标在菜单那里
+                view.core().pinned || at.is_some_and(|at| view.reaches(at))
+            })
+        });
+        self.strays = if on_icon || on_preview {
+            0
+        } else {
+            self.strays + 1
+        };
+        if self.strays < STRAYS {
+            self.linger(cx);
+        } else {
+            self.close_flyout(cx);
+        }
+    }
+
+    /// 在图标 `icon` 上方展开应用 `id` 的各个窗口。`quiet` 和 `settled` 见 [`Host`]。
+    fn expand(
+        &mut self,
+        id: &str,
+        icon: RECT,
+        (quiet, settled): (bool, bool),
+        cx: &AsyncApp,
+    ) -> Result<()> {
+        // 可能刚好在这时全关了
+        let Some(app) = self.apps.iter().find(|app| app.id == id).cloned() else {
             return Ok(());
         };
         let at = POINT {
@@ -408,6 +509,11 @@ impl Docks {
         };
         let (marks, shell) = (self.marks.clone(), self.shell.clone());
         self.open_flyout(at, cx, |host, cx| {
+            let host = Host {
+                quiet,
+                settled,
+                ..host
+            };
             let window = preview::open(&app, &marks, icon, shell, host, cx)?;
             Ok(Opened::Preview(window))
         })
@@ -443,6 +549,8 @@ impl Docks {
             plays: self.plays(cx),
             speed: self.config.animation.speed,
             after,
+            quiet: false,
+            settled: false,
             events: self.events.clone(),
         }
     }
@@ -526,19 +634,24 @@ impl Docks {
         }
     }
 
-    /// 菜单或窗口预览开着时，弹出它的那个 dock 停在原样，别的照常。
+    /// 告诉各个 dock 从自己这里弹出来、正开着的是什么。
     fn hold_docks(&self, cx: &AsyncApp) {
         let shown = self.shown_flyout(cx);
-        let previewing = match shown {
-            Some((_, Opened::Preview(window))) => cx.update(|cx| {
+        let raised = shown.and_then(|(_, flyout)| match flyout {
+            Opened::Menu(_) => Some(Raised::Menu),
+            Opened::Preview(window) => cx.update(|cx| {
                 let view = window.read(cx).ok()?;
-                Some(view.app().to_owned())
+                let app = view.app().to_owned();
+                Some(if view.core().quiet {
+                    Raised::Browse(app)
+                } else {
+                    Raised::Preview(app)
+                })
             }),
-            _ => None,
-        };
+        });
         self.each_on(cx, |monitor, view, cx| {
-            let open = shown.is_some_and(|(shown, _)| *shown == monitor.handle);
-            view.set_flyout(open, previewing.clone().filter(|_| open), cx);
+            let here = shown.is_some_and(|(shown, _)| *shown == monitor.handle);
+            view.set_raised(raised.clone().filter(|_| here), cx);
         });
     }
 
