@@ -41,7 +41,7 @@ use windows::{
 };
 
 use super::{
-    icons, live,
+    ex_style, icons, is_dock, live,
     monitor::{self, Monitor},
     system::Status,
     tray::{Marks, TrayIcon},
@@ -393,7 +393,8 @@ impl Worker {
                 return;
             }
             let window = GetAncestor(window, GA_ROOTOWNER);
-            if window.0 as isize == self.foreground || is_own_popup(window) {
+            // 右键菜单和窗口预览到前台只是暂时的，关掉就还回去，不算前台变化
+            if window.0 as isize == self.foreground || is_dock(window) {
                 return;
             }
             self.foreground = window.0 as isize;
@@ -476,16 +477,6 @@ impl Worker {
             self.apps.clone_from(&apps);
             self.send(Event::Apps(apps));
         }
-    }
-}
-
-/// 右键菜单和窗口预览：它们到前台只是暂时的，关掉就还回去，不算前台变化。设置窗口是正常窗口，要算。
-fn is_own_popup(window: HWND) -> bool {
-    let mut process = 0;
-    // SAFETY: 只读查询
-    unsafe {
-        GetWindowThreadProcessId(window, Some(&mut process));
-        process == GetCurrentProcessId() && ex_style(window).contains(WS_EX_TOOLWINDOW)
     }
 }
 
@@ -602,11 +593,6 @@ pub(super) fn is_app_window(window: HWND) -> bool {
             && !style.contains(WS_EX_TOOLWINDOW)
             && (style.contains(WS_EX_APPWINDOW) || !(owned || style.contains(WS_EX_NOACTIVATE)))
     }
-}
-
-fn ex_style(window: HWND) -> WINDOW_EX_STYLE {
-    // SAFETY: 只读查询
-    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32)
 }
 
 /// 程序自己用 `ITaskbarList::DeleteTab` 把窗口从任务栏上撤掉了，比如 Electron 的 `skipTaskbar`。

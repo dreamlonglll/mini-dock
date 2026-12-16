@@ -61,7 +61,10 @@ use windows::{
 use windows_core::implement;
 use windows_numerics::{Vector2, Vector3};
 
-use super::live::{self, Live};
+use super::{
+    live::{self, Live},
+    peek,
+};
 use crate::config::Backdrop;
 
 const GLASS_CLASS: PCWSTR = w!("MiniDockGlass");
@@ -688,6 +691,7 @@ pub(super) fn create_window(class: PCWSTR) -> Result<HWND> {
             let value = (&raw const on).cast::<c_void>();
             DwmSetWindowAttribute(window, attribute, value, size_of::<i32>() as u32)?;
         }
+        peek::exclude(window);
         Ok(window)
     }
 }

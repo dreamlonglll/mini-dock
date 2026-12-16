@@ -9,7 +9,6 @@ use windows::Win32::{
         Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND},
         Gdi::PtInRect,
     },
-    System::Threading::GetCurrentProcessId,
     UI::{
         Input::KeyboardAndMouse::{
             GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_RBUTTON,
@@ -19,7 +18,10 @@ use windows::Win32::{
     },
 };
 
-use super::surface::{clear_accent, point, set_attribute};
+use super::{
+    ex_style, is_ours, peek,
+    surface::{clear_accent, point, set_attribute},
+};
 
 /// 已经弹出来的菜单窗口。
 #[derive(Clone, Copy)]
@@ -53,6 +55,7 @@ impl Popup {
             set_attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
             set_attribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
             clear_accent(window);
+            peek::exclude(window);
 
             let data = Box::into_raw(Box::new(panel));
             if !SetWindowSubclass(window, Some(popup_proc), 1, data as usize).as_bool() {
@@ -151,7 +154,7 @@ extern "system" fn popup_proc(
     unsafe {
         match message {
             WM_NCDESTROY => drop(Box::from_raw(panel)),
-            WM_MOUSEACTIVATE if has_ex_style(hwnd, WS_EX_NOACTIVATE) => {
+            WM_MOUSEACTIVATE if ex_style(hwnd).contains(WS_EX_NOACTIVATE) => {
                 return LRESULT(MA_NOACTIVATE as isize);
             }
             // 投影盖着一截 dock，那里的点击要落到 dock 上。系统只肯把它让给同一个线程的窗口，
@@ -168,11 +171,6 @@ extern "system" fn popup_proc(
     }
 }
 
-fn has_ex_style(window: HWND, style: WINDOW_EX_STYLE) -> bool {
-    // SAFETY: 只读查询
-    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32).contains(style)
-}
-
 /// `at` 处压在 `window` 下面的是不是我们自己的窗口。
 fn ours_below(window: HWND, at: POINT) -> bool {
     let mut next = window;
@@ -181,13 +179,11 @@ fn ours_below(window: HWND, at: POINT) -> bool {
         while let Ok(below) = GetWindow(next, GW_HWNDNEXT) {
             let mut rect = RECT::default();
             if IsWindowVisible(below).as_bool()
-                && !has_ex_style(below, WS_EX_TRANSPARENT)
+                && !ex_style(below).contains(WS_EX_TRANSPARENT)
                 && GetWindowRect(below, &mut rect).is_ok()
                 && PtInRect(&rect, at).as_bool()
             {
-                let mut process = 0;
-                GetWindowThreadProcessId(below, Some(&mut process));
-                return process == GetCurrentProcessId();
+                return is_ours(below);
             }
             next = below;
         }

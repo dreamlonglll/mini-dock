@@ -6,6 +6,7 @@ pub mod icons;
 mod listen;
 pub mod live;
 pub mod monitor;
+pub mod peek;
 pub mod popup;
 pub mod shell;
 pub mod stage;
@@ -26,14 +27,15 @@ use windows::{
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
-            Threading::CreateMutexW,
+            Threading::{CreateMutexW, GetCurrentProcessId},
         },
         UI::WindowsAndMessaging::{
-            RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+            GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, RegisterWindowMessageW,
+            SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+            WINDOW_EX_STYLE, WS_EX_TOOLWINDOW,
         },
     },
-    core::{BOOL, HSTRING, s, w},
+    core::{BOOL, HSTRING, PCSTR, s, w},
 };
 
 /// Windows“设置 > 辅助功能 > 视觉效果 > 动画效果”的当前值。读不到按开启处理。
@@ -106,6 +108,36 @@ fn set_composition_attribute<T>(hwnd: HWND, attribute: u32, mut value: T) {
     if !done {
         log::warn!("窗口合成属性 {attribute} 设置失败");
     }
+}
+
+/// `dwmapi.dll` 里只有序号的导出。
+fn dwm_export(ordinal: u16) -> Option<*const c_void> {
+    // SAFETY: dwmapi 早已加载；指针的低 16 位是序号，高位为零，不会被当成名字去读
+    unsafe {
+        let dwm = GetModuleHandleW(w!("dwmapi.dll")).ok()?;
+        let export = GetProcAddress(dwm, PCSTR(std::ptr::without_provenance(ordinal.into())))?;
+        Some(export as *const c_void)
+    }
+}
+
+fn ex_style(window: HWND) -> WINDOW_EX_STYLE {
+    // SAFETY: 只读查询
+    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32)
+}
+
+/// 窗口是不是本进程的。
+fn is_ours(window: HWND) -> bool {
+    let mut process = 0;
+    // SAFETY: 只读查询
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut process));
+        process == GetCurrentProcessId()
+    }
+}
+
+/// dock 自己的各层窗口，右键菜单和窗口预览也算。设置窗口是正常窗口，不算。
+fn is_dock(window: HWND) -> bool {
+    is_ours(window) && ex_style(window).contains(WS_EX_TOOLWINDOW)
 }
 
 /// 挂起的 UWP 和其他虚拟桌面上的窗口“可见”但不显示。

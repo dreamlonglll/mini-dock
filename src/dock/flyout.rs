@@ -185,6 +185,9 @@ pub trait Flyout: Render + Sized {
     fn core(&self) -> &Core;
     fn core_mut(&mut self) -> &mut Core;
 
+    /// 刚开始淡出。
+    fn folded(&mut self) {}
+
     /// 不再响应操作，开始淡出。返回的窗口要由调用方在 gpui 的 update 之外交还前台。
     fn fold(&mut self, cx: &mut Context<Self>) -> Option<Popup> {
         let core = self.core_mut();
@@ -192,6 +195,7 @@ pub trait Flyout: Render + Sized {
             core.shown.set_target(0.0);
             // 主循环退出后没人收，忽略
             let _ = core.events.send(Event::FlyoutClosed);
+            self.folded();
             cx.notify();
         }
         self.core_mut().popup.take()

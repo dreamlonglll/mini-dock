@@ -30,7 +30,7 @@ use windows::{
 };
 
 use super::native::{self, Record};
-use crate::win::{self, listen, shell};
+use crate::win::{self, listen, peek, shell};
 
 /// 中间进程和守护进程的第一个参数，后面都跟着主进程的进程号和创建时间
 const LAUNCH: &str = "--guard-launch";
@@ -280,6 +280,8 @@ fn watch(process: u32, created: u64) -> Result<()> {
 
 /// 主进程没来得及恢复的话，替它恢复。
 fn recover() -> Result<()> {
+    // 正透视着的时候没了的话，别的窗口会一直是透明的框
+    let _ = peek::stop();
     let record = Record::open()?;
     let Some(original) = record.load() else {
         return Ok(());

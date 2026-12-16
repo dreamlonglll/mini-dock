@@ -33,25 +33,16 @@ use windows::{
                 DwmUpdateThumbnailProperties,
             },
         },
-        System::{
-            LibraryLoader::{GetModuleHandleW, GetProcAddress},
-            Threading::GetCurrentProcessId,
-            WinRT::RoGetActivationFactory,
-        },
+        System::WinRT::RoGetActivationFactory,
         UI::WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_LAYERED,
-            WS_EX_TOOLWINDOW,
+            EnumWindows, GetShellWindow, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_LAYERED,
         },
     },
-    core::{
-        BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface as _, PCSTR, Result, h, interface,
-        w,
-    },
+    core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface as _, Result, h, interface},
 };
 use windows_numerics::{Vector2, Vector3};
 
-use super::{shell, taskbar};
+use super::{dwm_export, ex_style, is_dock, shell, taskbar};
 
 /// 合成器和它底下的设备是同一个对象的两面；改动要由设备提交才会生效。
 pub fn compositor() -> Result<(Compositor, IDCompositionDesktopDevice)> {
@@ -97,19 +88,13 @@ type CreatePicture = unsafe extern "system" fn(
     *mut isize,
 ) -> HRESULT;
 
-/// `dwmapi.dll` 里只有序号的导出：把一个窗口的画面做成可以放进合成树的东西。
+/// 没有公开的导出：把一个窗口的画面做成可以放进合成树的东西。
 fn create_picture() -> Result<CreatePicture> {
     static LOADED: OnceLock<Option<CreatePicture>> = OnceLock::new();
     let load = || {
-        // SAFETY: dwmapi 早已加载；签名对应 Windows 11 各版本
-        unsafe {
-            let dwm = GetModuleHandleW(w!("dwmapi.dll")).ok()?;
-            let export = GetProcAddress(dwm, PCSTR(147 as *const u8))?;
-            Some(std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                CreatePicture,
-            >(export))
-        }
+        let export = dwm_export(147)?;
+        // SAFETY: 签名对应 Windows 11 各版本
+        Some(unsafe { std::mem::transmute::<*const c_void, CreatePicture>(export) })
     };
     (*LOADED.get_or_init(load)).ok_or_else(|| E_NOTIMPL.into())
 }
@@ -331,21 +316,7 @@ fn panes() -> Vec<Pane> {
 /// 会出现在任务栏上的普通窗口都当作不透明的。铺满屏幕的透明浮层、输入法面板不是这种窗口；整体半透明的窗口
 /// 带分层样式。
 fn is_solid(window: HWND) -> bool {
-    // SAFETY: 只读查询
-    let ex_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32);
-    !ex_style.contains(WS_EX_LAYERED) && shell::is_app_window(window)
-}
-
-/// 右键菜单和窗口预览也算，设置窗口是正常窗口，不算。
-fn is_dock(window: HWND) -> bool {
-    let mut process = 0;
-    // SAFETY: 只读查询
-    unsafe {
-        GetWindowThreadProcessId(window, Some(&mut process));
-        process == GetCurrentProcessId()
-            && WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32)
-                .contains(WS_EX_TOOLWINDOW)
-    }
+    !ex_style(window).contains(WS_EX_LAYERED) && shell::is_app_window(window)
 }
 
 fn overlaps(a: &RECT, b: &RECT) -> bool {

@@ -1,7 +1,7 @@
 //! 鼠标在应用的图标上停一会儿，或者它开着几个窗口时点一下图标，就在上方展开每个窗口的实时画面，点哪个切到哪个。
 //!
 //! 操作和系统任务栏的预览一样：指着卡片时右上角有关闭按钮，中键也能关，右键弹出窗口的菜单。关掉一个，其余的
-//! 滑过去补位，预览接着开着。
+//! 滑过去补位，预览接着开着。鼠标在一张卡片上多停一会儿，屏幕上就只留那个窗口，见 [`Peek`]。
 //!
 //! 面板从图标那里长出来，卡片离图标近的先到，远的跟上；收起时整体一起走，不再排队。键盘选择直接跳过去，不做动画。
 //! 画面由 [`Stage`] 摆在面板上面，每一帧都和卡片用同一个 [`Form`]。怎么弹出来、怎么收起见 [`super::flyout`]。
@@ -15,7 +15,7 @@ use anyhow::Result;
 use gpui::{
     AppContext as _, AsyncApp, Bounds, Context, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, RenderImage, Role, Size, StatefulInteractiveElement as _, Styled as _, Window,
+    Render, RenderImage, Role, Size, StatefulInteractiveElement as _, Styled as _, Task, Window,
     WindowHandle, canvas, div, point, prelude::FluentBuilder as _, px, size, white,
 };
 use windows::Win32::Foundation::{POINT, RECT, SIZE};
@@ -29,6 +29,7 @@ use crate::{
     motion::{self, Spring, Tick},
     win::{
         monitor::Monitor,
+        peek::Peek,
         shell::{self, Action, App, Event, Shell},
         stage::{self, Stage},
         surface,
@@ -69,6 +70,13 @@ const RISE: f32 = 12.0;
 /// 让窗口关闭之后、它真的关掉之前，卡片变到多淡。等这么久还没关，多半是在问要不要保存，卡片恢复原样
 const DIM: f32 = 0.45;
 const PATIENCE: Duration = Duration::from_millis(1500);
+
+/// 在卡片上停多久开始透视。已经在透视时，换一张卡片只要停一下；离开所有卡片这么久才结束，从一张滑到另一张时不闪
+const GAZE: Duration = Duration::from_millis(500);
+const TURN: Duration = Duration::from_millis(60);
+const LOOK_AWAY: Duration = Duration::from_millis(120);
+/// 选中一个窗口之后，等它真到了前台再结束透视，免得别的窗口先冒出来盖住它
+const HANDOVER: Duration = Duration::from_millis(100);
 
 struct Card {
     window: isize,
@@ -155,6 +163,11 @@ pub struct PreviewView {
     press: Option<Press>,
     /// 最近一次按在哪个窗口的卡片上
     pressed: isize,
+    /// 鼠标正看着哪个窗口，过一会儿就透视它
+    gazed: Option<isize>,
+    /// 等着开始、换一个或结束透视，丢弃就是取消
+    gaze: Option<Task<()>>,
+    peek: Option<Peek>,
 }
 
 /// 在图标 `icon`（屏幕上的物理像素）上方展开 `app` 的各个窗口。不能在 gpui 的 update 里调用。
@@ -234,6 +247,9 @@ pub fn open(
             pointer: None,
             press: None,
             pressed: 0,
+            gazed: None,
+            gaze: None,
+            peek: None,
         })
     })?;
     // 取画面要花点时间，赶在面板出现之前做完，动画才是一气呵成的
@@ -256,6 +272,11 @@ impl Flyout for PreviewView {
 
     fn core_mut(&mut self) -> &mut Core {
         &mut self.core
+    }
+
+    fn folded(&mut self) {
+        self.gaze = None;
+        self.peek = None;
     }
 }
 
@@ -337,6 +358,13 @@ impl PreviewView {
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
         let window = self.cards[index].window;
         log::debug!("从预览切到 {window:#x}");
+        if let Some(peek) = self.peek.take() {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(HANDOVER).await;
+                drop(peek);
+            })
+            .detach();
+        }
         // 前台直接交给选中的窗口，不先还给原来的，免得闪一下
         if let Some(popup) = self.fold(cx) {
             cx.spawn(async move |_, _| popup.let_through()).detach();
@@ -384,6 +412,7 @@ impl PreviewView {
     pub fn release(&mut self, window: &Window, cx: &mut Context<Self>) {
         const RETURN: Duration = Duration::from_millis(60);
         self.core.pinned = false;
+        cx.notify();
         if self.core.quiet {
             return;
         }
@@ -396,7 +425,6 @@ impl PreviewView {
             });
         })
         .detach();
-        cx.notify();
     }
 
     fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -412,6 +440,50 @@ impl PreviewView {
         // 开着菜单的时候，一直亮着菜单所属的那张
         if let Some(pointer) = self.pointer.filter(|_| !self.core.pinned) {
             self.hot = inside.then(|| self.grid.part_at(pointer)).flatten();
+        }
+    }
+
+    /// 鼠标看着的窗口换了的话，过一会儿跟着透视它。用键盘选的不算，按得快时整个屏幕会一直闪。
+    fn gaze(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let looks = self.core.is_open() && !self.core.pinned && self.pointer.is_some();
+        let card = self
+            .hot
+            .filter(|_| looks)
+            .map(|(index, _)| &self.cards[index]);
+        let card = card.filter(|card| card.closing.is_none());
+        let gazed = card.map(|card| card.window);
+        if self.gazed == gazed {
+            return;
+        }
+        self.gazed = gazed;
+        let wait = match (self.peek.is_some(), gazed.is_some()) {
+            (false, true) => GAZE,
+            (true, true) => TURN,
+            (true, false) => LOOK_AWAY,
+            (false, false) => {
+                self.gaze = None;
+                return;
+            }
+        };
+        self.gaze = Some(cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(wait).await;
+            // 预览可能已经收了
+            let _ = view.update_in(cx, |view, window, _| view.look(window));
+        }));
+    }
+
+    /// 透视 `gazed`，没有就结束透视。
+    fn look(&mut self, window: &Window) {
+        let (Some(target), Some(above)) = (self.gazed, surface::hwnd(window)) else {
+            self.peek = None;
+            return;
+        };
+        let looked = match &self.peek {
+            Some(peek) => peek.switch(target, above),
+            None => Peek::new(target, above).map(|peek| self.peek = Some(peek)),
+        };
+        if let Err(error) = looked {
+            log::warn!("透视不了窗口 {target:#x}：{error}");
         }
     }
 
@@ -731,6 +803,7 @@ impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 鼠标走得快的话，离开窗口之前最后报告的位置还在卡片上
         self.aim(window.is_window_hovered());
+        self.gaze(window, cx);
         let moving = self.advance();
         if self.core.proceed(moving, window) {
             self.stage = None;
