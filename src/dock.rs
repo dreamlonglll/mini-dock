@@ -155,7 +155,7 @@ impl Item {
         let marks = windows.filter_map(|window| Some((*window, marks.get(window)?)));
         // 窗口按最近用过的排，取第一个有角标的
         let badge = marks.clone().find_map(|(_, mark)| mark.badge.clone());
-        self.badge.set(badge, settled, retired);
+        self.badge.set(badge, settled, Instant::now(), retired);
         let requests = marks.filter(|(_, mark)| mark.alert != 0);
         let requests = requests.map(|(window, mark)| (window, mark.alert));
         self.alert.set(requests.collect(), settled);

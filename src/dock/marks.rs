@@ -1,6 +1,9 @@
 //! 应用图标上的角标，和请求注意时背后的底色。这里只管状态怎么变，画法在 [`super::paint`]。
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::RenderImage;
 
@@ -14,6 +17,10 @@ const BRIGHT: f32 = 1.0;
 const DIM: f32 = 0.2;
 /// 常亮时比闪到最亮时淡一点，久看不刺眼
 const STEADY: f32 = 0.75;
+
+/// 角标隔这么久没换过，再换时才交叉淡化。换得更勤的多半自己就是动画，比如转圈的进度：每张都淡化的话不光糊成
+/// 一片，还会让 dock 一刻不停地重画
+const RESTED: Duration = Duration::from_millis(600);
 
 /// 请求注意的底色。
 pub struct Alert {
@@ -92,6 +99,8 @@ pub struct Badge {
     old: Option<Arc<RenderImage>>,
     /// 新的盖过旧的，从 0 到 1
     swap: Spring,
+    /// 最近一次换图的时刻
+    changed: Option<Instant>,
 }
 
 impl Badge {
@@ -101,6 +110,7 @@ impl Badge {
             image: None,
             old: None,
             swap: Spring::at(1.0),
+            changed: None,
         }
     }
 
@@ -109,6 +119,7 @@ impl Badge {
         &mut self,
         image: Option<Arc<RenderImage>>,
         settled: bool,
+        now: Instant,
         retired: &mut Vec<Arc<RenderImage>>,
     ) {
         let target = if image.is_some() { 1.0 } else { 0.0 };
@@ -120,7 +131,14 @@ impl Badge {
             return;
         }
         retired.extend(self.old.take());
-        self.old = std::mem::replace(&mut self.image, image);
+        let old = std::mem::replace(&mut self.image, image);
+        let last = self.changed.replace(now);
+        let rested = last.is_none_or(|last| now.duration_since(last) >= RESTED);
+        if rested {
+            self.old = old;
+        } else {
+            retired.extend(old);
+        }
         // 没有旧的可以衬着时不用交叉淡化，出现的动画就够了
         self.swap.jump(if self.old.is_some() { 0.0 } else { 1.0 });
         self.swap.set_target(1.0);
@@ -267,16 +285,17 @@ mod tests {
     #[test]
     fn 角标出现更换消失() {
         let (first, second) = (picture(), picture());
+        let now = Instant::now();
         let mut retired = Vec::new();
         let mut badge = Badge::new();
-        badge.set(first.clone(), false, &mut retired);
+        badge.set(first.clone(), false, now, &mut retired);
         assert_eq!(badge.presence(), 0.0);
         while badge.tick(FRAME, &mut retired) {}
         assert_eq!(badge.presence(), 1.0);
         assert_eq!(badge.images().count(), 1);
 
         // 更换时两张叠着，底下那张不透明；换完旧的交出去
-        badge.set(second.clone(), false, &mut retired);
+        badge.set(second.clone(), false, now + RESTED, &mut retired);
         badge.tick(FRAME, &mut retired);
         assert_eq!(badge.images().next(), first.as_ref().map(|i| (i, 1.0)));
         assert_eq!(badge.images().count(), 2);
@@ -285,7 +304,7 @@ mod tests {
         assert_eq!(retired.pop(), first);
 
         // 消失途中还画得出来，完全消失后才交出去
-        badge.set(None, false, &mut retired);
+        badge.set(None, false, now + RESTED, &mut retired);
         badge.tick(FRAME, &mut retired);
         assert_eq!(badge.images().count(), 1);
         while badge.tick(FRAME, &mut retired) {}
@@ -296,20 +315,41 @@ mod tests {
     #[test]
     fn 角标消失途中又回来不从头开始() {
         let image = picture();
+        let now = Instant::now();
         let mut retired = Vec::new();
         let mut badge = Badge::new();
-        badge.set(image.clone(), true, &mut retired);
+        badge.set(image.clone(), true, now, &mut retired);
         assert_eq!(badge.presence(), 1.0);
-        badge.set(None, false, &mut retired);
+        badge.set(None, false, now, &mut retired);
         for _ in 0..4 {
             badge.tick(FRAME, &mut retired);
         }
         let before = badge.presence();
         assert!((0.1..0.9).contains(&before));
-        badge.set(image, false, &mut retired);
+        badge.set(image, false, now, &mut retired);
         assert_eq!(badge.presence(), before);
         while badge.tick(FRAME, &mut retired) {}
         assert_eq!(badge.presence(), 1.0);
         assert!(retired.is_empty());
+    }
+
+    #[test]
+    fn 一直在换的角标直接换不淡化() {
+        let mut now = Instant::now();
+        let mut retired = Vec::new();
+        let mut badge = Badge::new();
+        badge.set(picture(), true, now, &mut retired);
+        for count in 1..20 {
+            now += Duration::from_millis(100);
+            badge.set(picture(), false, now, &mut retired);
+            // 换完就停，不用再出帧；旧的马上交出去
+            assert!(!badge.tick(FRAME, &mut retired));
+            assert_eq!(badge.images().count(), 1);
+            assert_eq!(retired.len(), count);
+        }
+        // 歇了一阵再换，照常淡化
+        badge.set(picture(), false, now + RESTED, &mut retired);
+        assert!(badge.tick(FRAME, &mut retired));
+        assert_eq!(badge.images().count(), 2);
     }
 }

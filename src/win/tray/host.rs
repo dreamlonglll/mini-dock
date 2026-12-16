@@ -63,6 +63,9 @@ pub const INPUT: u32 = WM_APP + 1;
 
 /// `ITaskbarList3::SetOverlayIcon` 发给任务带窗口的消息：wParam 是窗口，lParam 是图标，空的表示去掉
 const SET_OVERLAY: u32 = WM_USER + 79;
+/// 角标只是换了张图的话，至少隔这么久才告诉界面一次。有的程序拿角标播动画，一秒换几十张；dock 每重画一次，系统都要把
+/// 玻璃重新合成一遍，换得太勤会拖慢整个桌面
+const BADGE_PACE: Duration = Duration::from_millis(100);
 const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
 const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
 
@@ -124,6 +127,7 @@ struct Host {
     /// 上次发出去的
     sent_icons: Vec<TrayIcon>,
     sent_marks: Marks,
+    marked: Instant,
 }
 
 /// 线程的主体。窗口建好之后才从 `ready` 报告，失败也从那里说。
@@ -152,6 +156,7 @@ pub fn run(events: Sender<Event>, inbox: Receiver<Input>, ready: Sender<Result<u
         foreground: HWND::default(),
         sent_icons: Vec::new(),
         sent_marks: Marks::new(),
+        marked: Instant::now(),
     }));
     if let Err(error) = create_windows() {
         let _ = ready.send(Err(error).context("创建托盘窗口失败"));
@@ -985,14 +990,59 @@ impl Host {
             marks.entry(window).or_default().alert = alert;
         }
         if marks != self.sent_marks {
-            self.sent_marks.clone_from(&marks);
-            let _ = self.events.send(Event::Marks(marks));
+            let wait = BADGE_PACE.saturating_sub(self.marked.elapsed());
+            if !wait.is_zero() && is_repaint(&self.sent_marks, &marks) {
+                // 到时候发的是那一刻最新的图，中间几张跳过
+                Timer::Publish.start(wait.as_millis() as u32 + 1);
+            } else {
+                self.marked = Instant::now();
+                self.sent_marks.clone_from(&marks);
+                let _ = self.events.send(Event::Marks(marks));
+            }
         }
         if self.flashes.is_empty()
             && let Some(hook) = self.renames.take()
         {
             // SAFETY: 是本线程装的
             let _ = unsafe { UnhookWinEvent(hook) };
+        }
+    }
+}
+
+/// 除了角标的图案，别的都没变：没有哪个窗口多了或少了角标，也没有新的请求。
+fn is_repaint(old: &Marks, new: &Marks) -> bool {
+    let same = |(window, mark): (&isize, &Mark)| {
+        new.get(window).is_some_and(|new| {
+            new.alert == mark.alert && new.badge.is_some() == mark.badge.is_some()
+        })
+    };
+    old.len() == new.len() && old.iter().all(same)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 只有换图才算重画() {
+        let badge = || Some(area::renew(None, image::RgbaImage::new(1, 1)));
+        let marks = |list: &[(isize, bool, u32)]| -> Marks {
+            let mark = |&(window, badged, alert): &(isize, bool, u32)| {
+                let badge = badged.then(badge).flatten();
+                (window, Mark { badge, alert })
+            };
+            list.iter().map(mark).collect()
+        };
+        let old = marks(&[(1, true, 0), (2, false, 3)]);
+        assert!(is_repaint(&old, &marks(&[(1, true, 0), (2, false, 3)])));
+        for new in [
+            marks(&[(1, true, 0)]),
+            marks(&[(1, true, 0), (3, false, 3)]),
+            marks(&[(1, true, 0), (2, false, 4)]),
+            marks(&[(1, true, 0), (2, true, 3)]),
+        ] {
+            assert!(!is_repaint(&old, &new));
+            assert!(!is_repaint(&new, &old));
         }
     }
 }
