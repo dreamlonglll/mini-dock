@@ -336,7 +336,7 @@ fn is_solid(window: HWND) -> bool {
     !ex_style.contains(WS_EX_LAYERED) && shell::is_app_window(window)
 }
 
-/// 右键菜单也算，设置窗口是正常窗口，不算。
+/// 右键菜单和窗口预览也算，设置窗口是正常窗口，不算。
 fn is_dock(window: HWND) -> bool {
     let mut process = 0;
     // SAFETY: 只读查询

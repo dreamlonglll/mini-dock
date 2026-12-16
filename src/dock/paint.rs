@@ -64,7 +64,7 @@ impl Palette {
     }
 }
 
-/// 提示气泡和右键菜单：文字、底、细边和投影的颜色。
+/// 提示气泡、右键菜单和窗口预览：文字、底、细边和投影的颜色。
 pub struct Sheet {
     pub ink: Hsla,
     pub paper: Hsla,

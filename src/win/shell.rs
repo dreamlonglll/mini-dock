@@ -92,11 +92,17 @@ pub enum Event {
         apps: Vec<String>,
         moved: String,
     },
-    /// 在 dock 上按了鼠标，开着的右键菜单该收起来
+    /// 在 dock 上按了鼠标，开着的右键菜单或窗口预览该收起来
     Pressed,
+    /// 展开应用 `app` 的各个窗口，`icon` 是它的图标在屏幕上的位置（物理像素）
+    OpenPreview {
+        app: String,
+        icon: RECT,
+    },
     /// 在屏幕上这个位置（物理像素）弹出右键菜单
     OpenMenu(POINT),
-    MenuClosed,
+    /// 右键菜单或窗口预览收起来了
+    FlyoutClosed,
     /// 打开设置窗口，放在这块屏幕上（HMONITOR）
     OpenSettings(isize),
     Quit,
@@ -421,7 +427,7 @@ impl Worker {
     }
 }
 
-/// 右键菜单：它到前台只是暂时的，关掉就还回去，不算前台变化。设置窗口是正常窗口，要算。
+/// 右键菜单和窗口预览：它们到前台只是暂时的，关掉就还回去，不算前台变化。设置窗口是正常窗口，要算。
 fn is_own_popup(window: HWND) -> bool {
     let mut process = 0;
     // SAFETY: 只读查询
@@ -662,6 +668,14 @@ fn exclusive_monitor() -> Option<isize> {
     }
 }
 
+/// 窗口的标题。
+pub fn title(window: isize) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: 缓冲区长度由切片带过去。标题由系统存着，对方卡住也不会拖住我们
+    let length = unsafe { GetWindowTextW(HWND(window as *mut _), &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+}
+
 /// 窗口在屏幕上的位置，不含看不见的缩放边框。DWM 给的画面就是这么大。
 pub(super) fn frame(window: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
@@ -676,6 +690,31 @@ pub(super) fn frame(window: HWND) -> Option<RECT> {
         queried.or_else(|_| GetWindowRect(window, &mut rect)).ok()?;
     }
     Some(rect)
+}
+
+/// 窗口的宽和高，物理像素。最小化的按还原之后的算。
+pub fn size(window: isize) -> Option<(i32, i32)> {
+    let window = HWND(window as *mut _);
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 全是只读查询，结构体的大小已设好
+    let rect = unsafe {
+        if !IsIconic(window).as_bool() {
+            frame(window)?
+        } else {
+            GetWindowPlacement(window, &mut placement).ok()?;
+            if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+                let screen = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+                monitor::describe(screen)?.work
+            } else {
+                placement.rcNormalPosition
+            }
+        }
+    };
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 pub(super) fn activate(window: HWND) {

@@ -8,6 +8,7 @@ pub mod live;
 pub mod monitor;
 pub mod popup;
 pub mod shell;
+pub mod stage;
 pub mod surface;
 pub mod system;
 pub mod taskbar;

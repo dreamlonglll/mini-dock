@@ -95,7 +95,7 @@ pub struct Layers {
     shared: Rc<Shared>,
 }
 
-/// dock 和右键菜单用的 gpui 窗口：透明、没有边框，建好先不显示，由 [`Layers`] 和
+/// dock、右键菜单和窗口预览用的 gpui 窗口：透明、没有边框，建好先不显示，由 [`Layers`] 和
 /// [`Popup`](super::popup::Popup) 改好样式和位置再显示。
 pub fn window_options() -> WindowOptions {
     WindowOptions {

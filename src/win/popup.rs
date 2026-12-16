@@ -1,6 +1,6 @@
-//! 右键菜单的弹出窗口：摆到光标旁、拿走前台，用完再还回去。
+//! 右键菜单和窗口预览的弹出窗口：摆好、拿走前台，用完再还回去。
 //!
-//! 菜单要在前台才收得到键盘，也靠它知道用户点了别处：前台一换就该关，系统自己的菜单也是这样。
+//! 它们要在前台才收得到键盘，也靠它知道用户点了别处：前台一换就该关，系统自己的菜单也是这样。
 
 use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -100,8 +100,8 @@ impl Popup {
         self.let_through();
     }
 
-    /// 让鼠标穿过去，淡出的途中不挡着下面。
-    fn let_through(self) {
+    /// 让鼠标穿过去，淡出的途中不挡着下面。前台要换给别的窗口时只做这一步，不还给原来的。
+    pub fn let_through(self) {
         // SAFETY: 窗口可能已经没了，各调用会返回错误
         unsafe {
             let ex_style = GetWindowLongPtrW(self.window, GWL_EXSTYLE);

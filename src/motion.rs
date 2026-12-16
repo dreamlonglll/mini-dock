@@ -49,10 +49,13 @@ pub const SWAP: Token = Token::new(0.18, 1.0);
 pub const BLINK: Token = Token::new(0.34, 1.0);
 /// 提示气泡浮现和消失
 pub const BUBBLE: Token = Token::new(0.15, 1.0);
-/// 右键菜单从点击处长出来
+/// 右键菜单从点击处长出来，窗口预览从图标处长出来
 pub const MENU_IN: Token = Token::new(0.20, 1.0);
-/// 右键菜单消失：主意已定，比出现快
+/// 它们消失：主意已定，比出现快
 pub const MENU_OUT: Token = Token::new(0.12, 1.0);
+/// 窗口预览的卡片一张接一张出现，隔多久（秒）。排在 [`STAGGERED`] 后面的一起来，谁都不用等太久
+pub const STAGGER: f32 = 0.03;
+pub const STAGGERED: usize = 3;
 /// dock 从屏幕底边升上来：刚启动，或者全屏程序退出了
 pub const RISE: Token = Token::new(0.36, 1.0);
 /// 自动隐藏的 dock 从屏幕底边出来：鼠标已经到了，等着用，比 [`RISE`] 快

@@ -23,7 +23,8 @@ use windows::Win32::Foundation::{POINT, RECT};
 use config::{Config, Monitors};
 use dock::{
     DockView, SINK_LIMIT,
-    menu::{self, MenuView},
+    flyout::{Host, Opened},
+    menu, preview,
 };
 use order::Order;
 use settings::SettingsView;
@@ -107,7 +108,7 @@ fn main() -> Result<()> {
                     edges: Vec::new(),
                     revealed: Vec::new(),
                     open: Vec::new(),
-                    menu: None,
+                    flyout: None,
                     settings: None,
                 };
                 docks.rebuild(cx);
@@ -175,8 +176,8 @@ struct Docks {
     /// 自动隐藏时，哪些屏幕（HMONITOR）上的 dock 出来了，以及还能容忍几次鼠标不在
     revealed: Vec<(isize, i32)>,
     open: Vec<(Monitor, WindowHandle<DockView>)>,
-    /// 最近一次弹出的右键菜单，和它所在的屏幕（HMONITOR）。可能已经关了
-    menu: Option<(isize, WindowHandle<MenuView>)>,
+    /// 最近一次弹出的右键菜单或窗口预览，和它所在的屏幕（HMONITOR）。可能已经关了
+    flyout: Option<(isize, Opened)>,
     settings: Option<WindowHandle<gpui::component::Root>>,
 }
 
@@ -187,6 +188,7 @@ impl Docks {
                 Event::Apps(apps) => {
                     self.apps = apps;
                     self.show_apps(cx);
+                    self.check_preview(cx);
                     self.get_ready(false, cx);
                 }
                 Event::Reordered { apps, moved } => {
@@ -195,8 +197,8 @@ impl Docks {
                 }
                 Event::Foreground(window) => {
                     self.foreground = window;
-                    // 菜单自己到前台不会报告，所以一定是切到了别处
-                    self.close_menu(cx);
+                    // 弹出来的窗口自己到前台不会报告，所以一定是切到了别处
+                    self.close_flyout(cx);
                     self.each(cx, |view, docks, cx| {
                         view.set_foreground(docks.foreground, cx);
                     });
@@ -253,14 +255,20 @@ impl Docks {
                         self.request_icons();
                     }
                 }
-                Event::Pressed => self.close_menu(cx),
+                Event::Pressed => self.close_flyout(cx),
+                Event::OpenPreview { app, icon } => {
+                    if let Err(error) = self.open_preview(&app, icon, cx) {
+                        log::error!("展开 {app} 的窗口失败：{error:#}");
+                    }
+                    self.hold_docks(cx);
+                }
                 Event::OpenMenu(at) => {
                     if let Err(error) = self.open_menu(at, cx) {
                         log::error!("弹出菜单失败：{error:#}");
                     }
                     self.hold_docks(cx);
                 }
-                Event::MenuClosed => self.hold_docks(cx),
+                Event::FlyoutClosed => self.hold_docks(cx),
                 Event::OpenSettings(monitor) => {
                     if let Err(error) = self.open_settings(monitor, cx) {
                         log::error!("打开设置窗口失败：{error:#}");
@@ -369,49 +377,102 @@ impl Docks {
     }
 
     fn open_menu(&mut self, at: POINT, cx: &AsyncApp) -> Result<()> {
+        self.open_flyout(at, cx, |host, cx| {
+            Ok(Opened::Menu(menu::open(at, host, cx)?))
+        })
+    }
+
+    /// 在图标 `icon` 上方展开应用 `id` 的各个窗口。
+    fn open_preview(&mut self, id: &str, icon: RECT, cx: &AsyncApp) -> Result<()> {
+        // 刚点下去就关得只剩一个了
+        let app = self.apps.iter().find(|app| app.id == id);
+        let Some(app) = app.filter(|app| app.windows.len() > 1).cloned() else {
+            return Ok(());
+        };
+        let at = POINT {
+            x: (icon.left + icon.right) / 2,
+            y: (icon.top + icon.bottom) / 2,
+        };
+        let (marks, shell) = (self.marks.clone(), self.shell.clone());
+        self.open_flyout(at, cx, |host, cx| {
+            let window = preview::open(&app, &marks, icon, shell, host, cx)?;
+            Ok(Opened::Preview(window))
+        })
+    }
+
+    /// 在 `at` 所在的屏幕上弹出菜单或窗口预览，顶替开着的那个。
+    fn open_flyout(
+        &mut self,
+        at: POINT,
+        cx: &AsyncApp,
+        open: impl FnOnce(Host, &AsyncApp) -> Result<Opened>,
+    ) -> Result<()> {
         let covers = |bounds: &RECT| {
             (bounds.left..bounds.right).contains(&at.x)
                 && (bounds.top..bounds.bottom).contains(&at.y)
         };
         let dock = self.open.iter().find(|(m, _)| covers(&m.bounds));
         let (monitor, _) = dock.context("点的地方没有 dock")?;
-        let (plays, speed) = (self.plays(cx), self.config.animation.speed);
-        let old = self.fold_menu(cx);
-        let menu = menu::open(at, monitor, plays, speed, old, self.events.clone(), cx);
-        if let (Err(_), Some(old)) = (&menu, old) {
+        let old = self.fold_flyout(cx);
+        let host = Host {
+            monitor,
+            plays: self.plays(cx),
+            speed: self.config.animation.speed,
+            after: old,
+            events: self.events.clone(),
+        };
+        let opened = open(host, cx);
+        if let (Err(_), Some(old)) = (&opened, old) {
             old.dismiss();
         }
-        self.menu = Some((monitor.handle, menu?));
+        self.flyout = Some((monitor.handle, opened?));
         Ok(())
     }
 
-    fn close_menu(&self, cx: &AsyncApp) {
-        if let Some(popup) = self.fold_menu(cx) {
+    fn close_flyout(&self, cx: &AsyncApp) {
+        if let Some(popup) = self.fold_flyout(cx) {
             popup.dismiss();
         }
     }
 
-    /// 让开着的菜单开始淡出，它占着的前台由调用方处理。
-    fn fold_menu(&self, cx: &AsyncApp) -> Option<Popup> {
-        let (_, menu) = self.menu.as_ref()?;
-        // 淡出完的窗口已经没了，更新会失败
-        let folded = cx.update(|cx| menu.update(cx, |menu, _, cx| menu.fold(cx)));
-        folded.ok()?
+    /// 让开着的菜单或窗口预览开始淡出，它占着的前台由调用方处理。
+    fn fold_flyout(&self, cx: &AsyncApp) -> Option<Popup> {
+        let (_, flyout) = self.flyout.as_ref()?;
+        flyout.fold(cx)
     }
 
-    /// 菜单开着时，弹出它的那个 dock 停在原样，别的照常。
+    /// 展开着的应用多了或者少了窗口，就把预览收起来。
+    fn check_preview(&self, cx: &AsyncApp) {
+        if let Some((_, Opened::Preview(window))) = &self.flyout {
+            let current = cx.update(|cx| window.read(cx).map(|view| view.is_current(&self.apps)));
+            // 已经关了的读不到
+            if current.is_ok_and(|current| !current) {
+                self.close_flyout(cx);
+            }
+        }
+    }
+
+    /// 菜单或窗口预览开着时，弹出它的那个 dock 停在原样，别的照常。
     fn hold_docks(&self, cx: &AsyncApp) {
-        let shown = self.shown_menu(cx);
+        let shown = self.shown_flyout(cx);
+        let previewing = match shown {
+            Some((_, Opened::Preview(window))) => cx.update(|cx| {
+                let view = window.read(cx).ok()?;
+                Some(view.app().to_owned())
+            }),
+            _ => None,
+        };
         self.each_on(cx, |monitor, view, cx| {
-            view.set_menu(shown == Some(monitor.handle), cx);
+            let open = shown.is_some_and(|(shown, _)| *shown == monitor.handle);
+            view.set_flyout(open, previewing.clone().filter(|_| open), cx);
         });
     }
 
-    /// 哪块屏幕上的 dock 开着菜单。
-    fn shown_menu(&self, cx: &AsyncApp) -> Option<isize> {
-        let (monitor, menu) = self.menu.as_ref()?;
-        cx.update(|cx| menu.read(cx).is_ok_and(MenuView::is_open))
-            .then_some(*monitor)
+    /// 正开着的菜单或窗口预览。
+    fn shown_flyout(&self, cx: &AsyncApp) -> Option<&(isize, Opened)> {
+        self.flyout
+            .as_ref()
+            .filter(|(_, flyout)| flyout.is_open(cx))
     }
 
     fn show_apps(&mut self, cx: &AsyncApp) {
@@ -485,7 +546,7 @@ impl Docks {
         if wanted.len() != current.len() || !current.iter().zip(&wanted).all(kept) {
             return self.rebuild(cx);
         }
-        self.close_menu(cx);
+        self.close_flyout(cx);
         for ((monitor, _), wanted) in self.open.iter_mut().zip(wanted) {
             *monitor = wanted;
         }
@@ -501,7 +562,7 @@ impl Docks {
     }
 
     fn rebuild(&mut self, cx: &AsyncApp) {
-        self.close_menu(cx);
+        self.close_flyout(cx);
         self.close(cx);
         let plays = self.plays(cx);
         for monitor in self.wanted_monitors() {
@@ -670,12 +731,13 @@ impl Docks {
         }
     }
 
-    /// 这块屏幕上的 dock 正在用，鼠标走开了也不能收：开着菜单，或者正按着鼠标。
+    /// 这块屏幕上的 dock 正在用，鼠标走开了也不能收：开着菜单或窗口预览，或者正按着鼠标。
     fn is_busy(&self, monitor: isize, cx: &AsyncApp) -> bool {
         let pressed = |(m, window): &(Monitor, WindowHandle<DockView>)| {
             m.handle == monitor && cx.update(|cx| window.read(cx).is_ok_and(DockView::is_pressed))
         };
-        self.shown_menu(cx) == Some(monitor) || self.open.iter().any(pressed)
+        let flyout = self.shown_flyout(cx);
+        flyout.is_some_and(|(shown, _)| *shown == monitor) || self.open.iter().any(pressed)
     }
 
     /// 滑出屏幕的窗口真正藏起来，之后不再出帧。返回是不是都藏好了。

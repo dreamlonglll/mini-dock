@@ -3,10 +3,12 @@
 //! 所有动画都在这里推进：每帧算一次弹簧和布局，直接画图标。窗口尺寸在动画期间不变。
 
 mod bubble;
+pub mod flyout;
 mod glyphs;
 mod marks;
 pub mod menu;
 mod paint;
+pub mod preview;
 mod tail;
 
 use std::{
@@ -20,6 +22,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, Size, Styled as _, Window,
     WindowAppearance, canvas, point, px,
 };
+use windows::Win32::Foundation::RECT;
 
 use crate::{
     config::Config,
@@ -84,8 +87,10 @@ pub struct DockView {
     magnify: Spring,
     /// 放大的中心忽然换了地方时，从旧位置滑过去的剩余距离
     drift: Spring,
-    /// 右键菜单是从这里弹出来的。开着的时候放大停在原样，不跟着指针走，看得出菜单是谁的
+    /// 右键菜单或窗口预览是从这里弹出来的。开着的时候放大停在原样，不跟着指针走，看得出是谁的
     held: Option<f32>,
+    /// 正展开着哪个应用的窗口预览
+    previewing: Option<String>,
     press: Option<Press>,
     /// 最近拖过的图标，画在最上面
     lifted: Option<String>,
@@ -119,6 +124,8 @@ struct Press {
     grab: f32,
     /// 已经拖起来了
     drag: Option<Drag>,
+    /// 按的是正展开着窗口预览的那个图标。按下时预览已经收了，松开时不能再展开一次
+    dismisses: bool,
 }
 
 struct Drag {
@@ -200,6 +207,7 @@ impl DockView {
             magnify: Spring::at(0.0),
             drift: Spring::at(0.0),
             held: None,
+            previewing: None,
             press: None,
             lifted: None,
             last_frame: None,
@@ -292,8 +300,9 @@ impl DockView {
         self.press.is_some()
     }
 
-    /// 右键菜单是不是开着，而且是从这个 dock 上弹出来的。
-    pub fn set_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+    /// 右键菜单或窗口预览是不是开着，而且是从这个 dock 上弹出来的。`previewing` 是展开着的应用。
+    pub fn set_flyout(&mut self, open: bool, previewing: Option<String>, cx: &mut Context<Self>) {
+        self.previewing = previewing;
         if self.held.is_some() != open {
             self.hold(open.then(|| f32::from(self.pointer.x)));
             cx.notify();
@@ -752,6 +761,8 @@ impl DockView {
             return;
         }
         let _ = self.events.send(Event::Pressed);
+        let dismisses =
+            matches!(&self.hot, Some(Target::App(app)) if self.previewing.as_ref() == Some(app));
 
         let x = f32::from(event.position.x);
         let grab = match &self.hot {
@@ -769,6 +780,7 @@ impl DockView {
             since: Instant::now(),
             grab: grab.unwrap_or_default(),
             drag: None,
+            dismisses,
         });
         if let Some(Target::Tray(icon)) = self.hot
             && let Some(button) = tray_button(event.button)
@@ -818,15 +830,17 @@ impl DockView {
                     self.system.open(Panel::PowerUser);
                 }
             }
-            (Some(target), MouseButton::Left) if clicked => self.click(&target),
+            (Some(target), MouseButton::Left) if clicked && !press.dismisses => {
+                self.click(&target, width);
+            }
             _ => {}
         }
     }
 
-    fn click(&mut self, target: &Target) {
+    fn click(&mut self, target: &Target, width: f32) {
         match target {
             Target::Start => self.system.open(Panel::Start),
-            Target::App(app) => self.click_app(app),
+            Target::App(app) => self.click_app(app, width),
             Target::Arrow => {
                 self.tail.toggle();
                 self.toggled = Some(self.pointer);
@@ -838,17 +852,37 @@ impl DockView {
         }
     }
 
-    fn click_app(&self, app: &str) {
-        let Some(item) = self.index(app).map(|index| &self.items[index]) else {
+    fn click_app(&mut self, app: &str, width: f32) {
+        let Some(index) = self.index(app) else {
             return;
         };
-        let action = click_action(&item.app.windows, self.foreground);
+        let action = click_action(&self.items[index].app.windows, self.foreground);
         log::debug!("点击 {app}：{action:?}");
         match action {
             Some(Click::Activate(window)) => self.shell.activate(window),
             Some(Click::Minimize(window)) => self.shell.minimize(window),
+            Some(Click::Expand) => {
+                if let Some(icon) = self.icon_on_screen(index, width) {
+                    let app = app.to_owned();
+                    // 主循环退出后没人收，忽略
+                    let _ = self.events.send(Event::OpenPreview { app, icon });
+                    self.hold(Some(f32::from(self.pointer.x)));
+                }
+            }
             None => {}
         }
+    }
+
+    /// 第 `index` 个图标现在占着屏幕上的哪一块，物理像素。至少和底板一样高，弹在它上方的东西才不会压住 dock。
+    fn icon_on_screen(&self, index: usize, width: f32) -> Option<RECT> {
+        let (metrics, layout) = self.layout(width);
+        let place = layout::centers(&self.presence())[index];
+        let (center, scale) = layout.icon(place + self.items[index].shift.value());
+        let (bar, side) = (metrics.bar_height(), metrics.icon * scale);
+        let height = bar.max(bar - metrics.baseline(bar) + side);
+        let (left, right) = (center - side * 0.5, center + side * 0.5);
+        let layers = self.layers.as_ref()?;
+        Some(layers.on_screen(left, right, height, self.lift(), self.scale))
     }
 
     /// 每次更新之后收拾一遍。藏着的窗口、没引起重画的更新都不会出帧，换下来的贴图只有在这里才还得回去。
@@ -1062,21 +1096,18 @@ pub fn icon_px(config: &Config, scale: f32) -> u32 {
 enum Click {
     Activate(isize),
     Minimize(isize),
+    /// 在图标上方展开各个窗口，让用户挑
+    Expand,
 }
 
-/// 点击的效果和系统任务栏一致：不在前台就切过去，已在前台就最小化；有多个窗口时轮流切换。
-/// `windows` 按 Z 序，最近用过的在前。
+/// 点击的效果和系统任务栏一致：不在前台就切过去，已在前台就最小化；有多个窗口时展开来挑。
 fn click_action(windows: &[isize], foreground: isize) -> Option<Click> {
-    let first = *windows.first()?;
-    if !windows.contains(&foreground) {
-        return Some(Click::Activate(first));
+    match *windows {
+        [] => None,
+        [window] if window == foreground => Some(Click::Minimize(window)),
+        [window] => Some(Click::Activate(window)),
+        _ => Some(Click::Expand),
     }
-    Some(if windows.len() == 1 {
-        Click::Minimize(foreground)
-    } else {
-        // 最久没用的那个，连续点击就能走遍所有窗口
-        Click::Activate(*windows.iter().rev().find(|w| **w != foreground)?)
-    })
 }
 
 /// 托盘图标只理会这三个键。
@@ -1134,23 +1165,8 @@ mod tests {
         assert_eq!(click_action(&[], 1), None);
         assert_eq!(click_action(&[1], 9), Some(Click::Activate(1)));
         assert_eq!(click_action(&[1], 1), Some(Click::Minimize(1)));
-        assert_eq!(click_action(&[2, 1], 9), Some(Click::Activate(2)));
-    }
-
-    #[test]
-    fn 连续点击走遍所有窗口() {
-        // 每次激活都会把那个窗口提到 Z 序最前
-        let mut order = vec![1, 2, 3];
-        let mut visited = Vec::new();
-        for _ in 0..3 {
-            let Some(Click::Activate(next)) = click_action(&order, order[0]) else {
-                panic!("多窗口时不应最小化");
-            };
-            order.retain(|w| *w != next);
-            order.insert(0, next);
-            visited.push(next);
-        }
-        visited.sort_unstable();
-        assert_eq!(visited, [1, 2, 3]);
+        // 在不在前台都展开
+        assert_eq!(click_action(&[2, 1], 9), Some(Click::Expand));
+        assert_eq!(click_action(&[2, 1], 2), Some(Click::Expand));
     }
 }
