@@ -29,7 +29,7 @@ use crate::{
     layout::{self, Focus, Layout, Metrics, Spot},
     motion::{self, Spring, Tick},
     win::{
-        shell::{App, Event, Shell},
+        shell::{Action, App, Event, Shell},
         surface::{self, Layers},
         system::{Panel, Status, System},
         tray::{Button, Marks, Tray, TrayIcon, TrayInput},
@@ -860,7 +860,7 @@ impl DockView {
         log::debug!("点击 {app}：{action:?}");
         match action {
             Some(Click::Activate(window)) => self.shell.activate(window),
-            Some(Click::Minimize(window)) => self.shell.minimize(window),
+            Some(Click::Minimize(window)) => self.shell.act(window, Action::Minimize),
             Some(Click::Expand) => {
                 if let Some(icon) = self.icon_on_screen(index, width) {
                     let app = app.to_owned();

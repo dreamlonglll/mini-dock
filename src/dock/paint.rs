@@ -54,6 +54,11 @@ impl Palette {
         }
     }
 
+    /// 关闭按钮指着时的底色，和 Windows 标题栏上的一样红。
+    pub fn danger(&self) -> Hsla {
+        hsla(5.0 / 360.0, 0.75, 0.44, 1.0)
+    }
+
     /// 请求注意的底色，和 Windows 任务栏一样用橙色。
     pub fn alert(&self) -> Hsla {
         if self.dark {

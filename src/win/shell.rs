@@ -101,11 +101,52 @@ pub enum Event {
     },
     /// 在屏幕上这个位置（物理像素）弹出右键菜单
     OpenMenu(POINT),
+    /// 在窗口预览上右键点了窗口 `window`，在 `at` 弹出它的菜单
+    OpenWindowMenu {
+        at: POINT,
+        window: isize,
+    },
+    /// 在窗口的菜单里选了一项
+    Act(isize, Action),
     /// 右键菜单或窗口预览收起来了
     FlyoutClosed,
     /// 打开设置窗口，放在这块屏幕上（HMONITOR）
     OpenSettings(isize),
     Quit,
+}
+
+/// 对窗口做的操作，和它自己的系统菜单一致。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    Restore,
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl Action {
+    const ALL: [Self; 4] = [Self::Restore, Self::Minimize, Self::Maximize, Self::Close];
+
+    /// 窗口现在做得了哪些。
+    pub fn available(window: isize) -> Vec<Self> {
+        let window = HWND(window as *mut _);
+        // SAFETY: 全是只读查询
+        let (minimized, maximized, style) = unsafe {
+            (
+                IsIconic(window).as_bool(),
+                IsZoomed(window).as_bool(),
+                WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32),
+            )
+        };
+        let mut actions = Self::ALL.to_vec();
+        actions.retain(|action| match action {
+            Self::Restore => minimized || maximized,
+            Self::Minimize => !minimized && style.contains(WS_MINIMIZEBOX),
+            Self::Maximize => !maximized && style.contains(WS_MAXIMIZEBOX),
+            Self::Close => true,
+        });
+        actions
+    }
 }
 
 impl App {
@@ -128,7 +169,8 @@ pub struct App {
 
 const REFRESH: u32 = WM_APP + 1;
 const ACTIVATE: u32 = WM_APP + 2;
-const MINIMIZE: u32 = WM_APP + 3;
+/// wParam 是 [`Action`] 在 `ALL` 里排第几
+const ACT: u32 = WM_APP + 3;
 const BACKDROP: u32 = WM_APP + 4;
 
 /// 合并一串窗口事件的等待时间（毫秒）
@@ -165,20 +207,21 @@ impl Shell {
     /// 设定需要哪些像素尺寸的图标，并触发一次刷新。
     pub fn set_icon_sizes(&self, sizes: Vec<u32>) {
         *self.icon_sizes.lock().unwrap() = sizes;
-        self.post(REFRESH, 0);
+        self.post(REFRESH, 0, 0);
     }
 
     pub fn activate(&self, window: isize) {
-        self.post(ACTIVATE, window);
+        self.post(ACTIVATE, 0, window);
     }
 
-    pub fn minimize(&self, window: isize) {
-        self.post(MINIMIZE, window);
+    pub fn act(&self, window: isize, action: Action) {
+        self.post(ACT, action as usize, window);
     }
 
-    fn post(&self, message: u32, window: isize) {
+    fn post(&self, message: u32, param: usize, window: isize) {
+        let (param, window) = (WPARAM(param), LPARAM(window));
         // SAFETY: 只是投递消息，线程已退出时返回错误
-        let posted = unsafe { PostThreadMessageW(self.thread, message, WPARAM(0), LPARAM(window)) };
+        let posted = unsafe { PostThreadMessageW(self.thread, message, param, window) };
         if let Err(error) = posted {
             log::error!("Shell 线程没有响应：{error}");
         }
@@ -240,8 +283,10 @@ fn run(events: Sender<Event>, icon_sizes: Arc<Mutex<Vec<u32>>>, ready: Sender<u3
                     with_worker(|worker| worker.survey());
                 }
                 ACTIVATE if message.hwnd.is_invalid() => activate(window),
-                MINIMIZE if message.hwnd.is_invalid() => {
-                    let _ = ShowWindowAsync(window, SW_MINIMIZE);
+                ACT if message.hwnd.is_invalid() => {
+                    if let Some(action) = Action::ALL.get(message.wParam.0) {
+                        act(window, *action);
+                    }
                 }
                 _ => {
                     let _ = TranslateMessage(&message);
@@ -717,12 +762,49 @@ pub fn size(window: isize) -> Option<(i32, i32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+fn act(window: HWND, action: Action) {
+    log::debug!("对 {:?} {action:?}", window.0);
+    // SAFETY: 对别的进程的窗口只投递，对方卡死也不会拖住我们
+    unsafe {
+        match action {
+            Action::Restore => {
+                let _ = ShowWindowAsync(window, SW_RESTORE);
+                focus(window);
+            }
+            Action::Minimize => _ = ShowWindowAsync(window, SW_MINIMIZE),
+            Action::Maximize => {
+                let _ = ShowWindowAsync(window, SW_MAXIMIZE);
+                focus(window);
+            }
+            Action::Close => {
+                // 还有没保存的东西时，让它能把询问的对话框弹到前面来
+                let mut process = 0;
+                GetWindowThreadProcessId(window, Some(&mut process));
+                let _ = AllowSetForegroundWindow(process);
+                let close = WPARAM(SC_CLOSE as usize);
+                if let Err(error) =
+                    PostMessageW(Some(window), WM_SYSCOMMAND, close, LPARAM::default())
+                {
+                    log::warn!("关不掉窗口 {:?}：{error}", window.0);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn activate(window: HWND) {
     // SAFETY: 对别的进程的窗口只用异步版本，对方卡死也不会拖住我们
     unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindowAsync(window, SW_RESTORE);
         }
+    }
+    focus(window);
+}
+
+fn focus(window: HWND) {
+    // SAFETY: 窗口可能已经没了，各调用会返回错误
+    unsafe {
         let accepted = SetForegroundWindow(window).as_bool();
         log::debug!(
             "切到 {:?}：接受={accepted}，现在的前台 {:?}",

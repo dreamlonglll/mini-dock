@@ -1,4 +1,4 @@
-//! dock 的右键菜单，画在单独的弹出窗口里，从点击的地方长出来。
+//! dock 和窗口预览的右键菜单，画在单独的弹出窗口里，从点击的地方长出来。
 //!
 //! 键盘选择直接跳过去，不做动画。怎么弹出来、怎么收起见 [`super::flyout`]。
 
@@ -15,31 +15,56 @@ use super::{
     flyout::{self, Core, Flyout, Host, Place},
     tail::Touch,
 };
-use crate::win::{monitor::Monitor, shell::Event, surface};
-
-const ITEMS: [(Item, &str); 2] = [(Item::Settings, "设置…"), (Item::Quit, "退出 mini-dock")];
+use crate::win::{
+    monitor::Monitor,
+    shell::{Action, Event},
+    surface,
+};
 
 const WIDTH: f32 = 168.0;
 const ROW: f32 = 32.0;
-/// 两项之间的空隙，分隔线画在正中
+/// 两组之间的空隙，分隔线画在正中
 const DIVIDER: f32 = 9.0;
 const PADDING: f32 = 5.0;
-const HEIGHT: f32 = PADDING * 2.0 + (ROW + DIVIDER) * ITEMS.len() as f32 - DIVIDER;
 const FONT: f32 = 13.0;
 /// 按着右键打开菜单后，移动超过这么多像素再松开才算选中，否则就是普通的一次点击
 const TRAVEL: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Item {
+pub enum Item {
     Settings,
     Quit,
+    /// 对这个窗口做一个操作
+    Act(isize, Action),
+}
+
+impl Item {
+    /// dock 自己的菜单。
+    pub const DOCK: [Self; 2] = [Self::Settings, Self::Quit];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Settings => "设置…",
+            Self::Quit => "退出 mini-dock",
+            Self::Act(_, Action::Restore) => "还原",
+            Self::Act(_, Action::Minimize) => "最小化",
+            Self::Act(_, Action::Maximize) => "最大化",
+            Self::Act(_, Action::Close) => "关闭窗口",
+        }
+    }
+
+    /// 和上面的项隔开：点错了代价最大的单独放。
+    fn divided(self) -> bool {
+        matches!(self, Self::Quit | Self::Act(_, Action::Close))
+    }
 }
 
 pub struct MenuView {
     core: Core,
     /// 在哪块屏幕上打开的（HMONITOR）
     monitor: isize,
-    rows: [Touch; ITEMS.len()],
+    list: List,
+    rows: Vec<Touch>,
     selected: Option<usize>,
     /// 在菜单里按着鼠标
     pressed: bool,
@@ -48,8 +73,14 @@ pub struct MenuView {
 }
 
 /// 在光标 `at` 处（屏幕上的物理像素）弹出菜单。不能在 gpui 的 update 里调用。
-pub fn open(at: POINT, host: Host, cx: &AsyncApp) -> Result<WindowHandle<MenuView>> {
-    let place = place(at, host.monitor);
+pub fn open(
+    at: POINT,
+    items: &[Item],
+    host: Host,
+    cx: &AsyncApp,
+) -> Result<WindowHandle<MenuView>> {
+    let list = List::new(items);
+    let place = place(at, list.height, host.monitor);
     // 靠边时菜单会挪开，光标可能落在它外面
     let panel = place.panel;
     let origin = (
@@ -60,7 +91,8 @@ pub fn open(at: POINT, host: Host, cx: &AsyncApp) -> Result<WindowHandle<MenuVie
         cx.new(|cx| MenuView {
             core: Core::new(&place, origin, &host, window, cx),
             monitor: host.monitor.handle,
-            rows: std::array::from_fn(|_| Touch::new()),
+            rows: list.rows.iter().map(|_| Touch::new()).collect(),
+            list,
             selected: None,
             pressed: false,
             armed: false,
@@ -83,9 +115,10 @@ impl Flyout for MenuView {
 impl MenuView {
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close(cx);
-        let _ = self.core.events.send(match ITEMS[index].0 {
+        let _ = self.core.events.send(match self.list.rows[index].0 {
             Item::Settings => Event::OpenSettings(self.monitor),
             Item::Quit => Event::Quit,
+            Item::Act(window, action) => Event::Act(window, action),
         });
     }
 
@@ -97,7 +130,7 @@ impl MenuView {
     }
 
     fn point_at(&mut self, position: Point<Pixels>) {
-        self.selected = row_at(self.core.within(position));
+        self.selected = self.list.row_at(self.core.within(position));
         self.armed |= self.core.travel(position) > TRAVEL;
     }
 
@@ -105,7 +138,7 @@ impl MenuView {
         if !self.core.is_open() {
             return;
         }
-        if !inside(self.core.within(event.position)) {
+        if !self.list.contains(self.core.within(event.position)) {
             return self.close(cx);
         }
         self.point_at(event.position);
@@ -121,7 +154,7 @@ impl MenuView {
             return;
         }
         // 没落在哪一项上就接着开着，等下一次点击
-        if let Some(index) = row_at(self.core.within(event.position)) {
+        if let Some(index) = self.list.row_at(self.core.within(event.position)) {
             self.choose(index, cx);
         }
     }
@@ -147,7 +180,7 @@ impl MenuView {
 
     /// 选下一项（1）或上一项（-1）。按键很密，底色直接跳过去。
     fn step(&mut self, by: isize) {
-        let index = neighbor(self.selected, by);
+        let index = neighbor(self.rows.len(), self.selected, by);
         self.selected = Some(index);
         for (row, touch) in self.rows.iter_mut().enumerate() {
             touch.hover.jump(if row == index { 1.0 } else { 0.0 });
@@ -172,32 +205,33 @@ impl Render for MenuView {
         let pose = self.core.pose();
         let corner = pose.at(Point::default());
         let size = |v: f32| pose.size(v);
-        let rows = ITEMS.iter().enumerate().map(|(index, (_, label))| {
+        let rows = self.list.rows.iter().enumerate();
+        let rows = rows.map(|(index, (item, top))| {
             div()
                 .id(index)
                 .role(Role::MenuItem)
-                .aria_label(*label)
+                .aria_label(item.label())
                 .when(self.selected == Some(index), |row| {
                     row.aria_active_descendant()
                 })
                 .absolute()
                 .left(size(PADDING))
                 .right(size(PADDING))
-                .top(size(row_top(index)))
+                .top(size(*top))
                 .h(size(ROW))
                 .px(size(12.0))
                 .flex()
                 .items_center()
                 .rounded(size(5.0))
                 .bg(sheet.ink.opacity(self.rows[index].tint()))
-                .child(*label)
+                .child(item.label())
         });
-        let dividers = (1..ITEMS.len()).map(|index| {
+        let dividers = self.list.dividers().map(|middle| {
             div()
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(size(row_top(index) - DIVIDER * 0.5) - px(0.5))
+                .top(size(middle) - px(0.5))
                 .h(px(1.0))
                 .bg(sheet.edge)
         });
@@ -208,7 +242,7 @@ impl Render for MenuView {
             .left(corner.x)
             .top(corner.y)
             .w(size(WIDTH))
-            .h(size(HEIGHT))
+            .h(size(self.list.height))
             .rounded(size(8.0))
             .bg(sheet.paper)
             .shadow(flyout::shadow(&sheet))
@@ -230,34 +264,59 @@ impl Render for MenuView {
 }
 
 /// 到头就绕回来。还没有选中时，往下是第一项，往上是最后一项。
-fn neighbor(selected: Option<usize>, by: isize) -> usize {
+fn neighbor(count: usize, selected: Option<usize>, by: isize) -> usize {
     let from = selected.map_or(if by > 0 { -1 } else { 0 }, |index| index as isize);
-    (from + by).rem_euclid(ITEMS.len() as isize) as usize
+    (from + by).rem_euclid(count as isize) as usize
 }
 
-fn row_top(index: usize) -> f32 {
-    PADDING + (ROW + DIVIDER) * index as f32
+/// 各项摆在哪里，以菜单左上角为原点。
+struct List {
+    /// 每一项和它的上沿
+    rows: Vec<(Item, f32)>,
+    height: f32,
 }
 
-/// `at` 以菜单左上角为原点。
-fn inside(at: Point<Pixels>) -> bool {
-    (0.0..WIDTH).contains(&f32::from(at.x)) && (0.0..HEIGHT).contains(&f32::from(at.y))
-}
+impl List {
+    fn new(items: &[Item]) -> Self {
+        let mut bottom = PADDING;
+        let rows = items.iter().enumerate().map(|(index, item)| {
+            if index > 0 && item.divided() {
+                bottom += DIVIDER;
+            }
+            let top = bottom;
+            bottom += ROW;
+            (*item, top)
+        });
+        let rows = rows.collect();
+        Self {
+            rows,
+            height: bottom + PADDING,
+        }
+    }
 
-/// 指针在哪一项上。按完全展开后的位置算，长出来的途中也点得准。
-fn row_at(at: Point<Pixels>) -> Option<usize> {
-    let over = |index: &usize| {
-        let top = row_top(*index);
-        (top..top + ROW).contains(&f32::from(at.y))
-    };
-    inside(at).then(|| (0..ITEMS.len()).find(over)).flatten()
+    /// 各条分隔线的位置。
+    fn dividers(&self) -> impl Iterator<Item = f32> {
+        let rows = self.rows.iter().skip(1);
+        rows.filter(|(item, _)| item.divided())
+            .map(|(_, top)| top - DIVIDER * 0.5)
+    }
+
+    fn contains(&self, at: Point<Pixels>) -> bool {
+        (0.0..WIDTH).contains(&f32::from(at.x)) && (0.0..self.height).contains(&f32::from(at.y))
+    }
+
+    fn row_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let over = |(_, top): &(Item, f32)| (*top..top + ROW).contains(&f32::from(at.y));
+        let index = || self.rows.iter().position(over);
+        self.contains(at).then(index).flatten()
+    }
 }
 
 /// 左右以光标居中，底边贴着光标，放不下时往里挪。
-fn place(at: POINT, monitor: &Monitor) -> Place {
+fn place(at: POINT, height: f32, monitor: &Monitor) -> Place {
     let work = monitor.work;
     let physical = |v: f32| (v * monitor.scale).round() as i32;
-    let (width, height) = (physical(WIDTH), physical(HEIGHT));
+    let (width, height) = (physical(WIDTH), physical(height));
     let left = (at.x - width / 2).min(work.right - width).max(work.left);
     let top = (at.y - height).min(work.bottom - height).max(work.top);
     let panel = RECT {
@@ -292,9 +351,14 @@ mod tests {
         primary: false,
     };
 
+    fn dock() -> List {
+        List::new(&Item::DOCK)
+    }
+
     #[test]
     fn 菜单底边贴着光标且左右居中() {
-        let Place { frame, panel } = place(POINT { x: -1000, y: 1100 }, &MONITOR);
+        let at = POINT { x: -1000, y: 1100 };
+        let Place { frame, panel } = place(at, dock().height, &MONITOR);
         assert_eq!(panel, rect(-1105, 996, -895, 1100));
         assert_eq!(frame, rect(-1130, 971, -870, 1125));
     }
@@ -302,7 +366,7 @@ mod tests {
     #[test]
     fn 菜单和投影都不出屏幕() {
         for (x, y) in [(-2560, 1139), (-1, 1139), (-2560, -240), (-1, -240)] {
-            let Place { frame, panel } = place(POINT { x, y }, &MONITOR);
+            let Place { frame, panel } = place(POINT { x, y }, dock().height, &MONITOR);
             let Monitor { bounds, work, .. } = MONITOR;
             assert!(panel.left >= work.left && panel.right <= work.right);
             assert!(panel.top >= work.top && panel.bottom <= work.bottom);
@@ -317,22 +381,34 @@ mod tests {
 
     #[test]
     fn 上下键绕着走() {
-        let last = ITEMS.len() - 1;
-        assert_eq!(neighbor(None, 1), 0);
-        assert_eq!(neighbor(None, -1), last);
-        assert_eq!(neighbor(Some(0), 1), 1);
-        assert_eq!(neighbor(Some(last), 1), 0);
-        assert_eq!(neighbor(Some(0), -1), last);
+        assert_eq!(neighbor(4, None, 1), 0);
+        assert_eq!(neighbor(4, None, -1), 3);
+        assert_eq!(neighbor(4, Some(0), 1), 1);
+        assert_eq!(neighbor(4, Some(3), 1), 0);
+        assert_eq!(neighbor(4, Some(0), -1), 3);
     }
 
     #[test]
     fn 指到哪一项() {
-        let at = |y: f32| row_at(point(px(WIDTH * 0.5), px(y)));
+        let list = dock();
+        let at = |y: f32| list.row_at(point(px(WIDTH * 0.5), px(y)));
         assert_eq!(at(PADDING - 1.0), None);
         assert_eq!(at(PADDING + 1.0), Some(0));
         assert_eq!(at(PADDING + ROW + 1.0), None);
-        assert_eq!(at(HEIGHT - PADDING - 1.0), Some(1));
-        assert_eq!(at(HEIGHT - PADDING + 1.0), None);
-        assert_eq!(row_at(point(px(-1.0), px(PADDING + 1.0))), None);
+        assert_eq!(at(list.height - PADDING - 1.0), Some(1));
+        assert_eq!(at(list.height - PADDING + 1.0), None);
+        assert_eq!(list.row_at(point(px(-1.0), px(PADDING + 1.0))), None);
+    }
+
+    #[test]
+    fn 只有关闭和退出单独隔开() {
+        let items = [Action::Restore, Action::Minimize, Action::Close];
+        let list = List::new(&items.map(|action| Item::Act(1, action)));
+        assert_eq!(list.dividers().count(), 1);
+        assert_eq!(list.height, PADDING * 2.0 + ROW * 3.0 + DIVIDER);
+        // 只剩一项时上面没东西可隔
+        let alone = List::new(&[Item::Act(1, Action::Close)]);
+        assert_eq!(alone.dividers().count(), 0);
+        assert_eq!(alone.height, PADDING * 2.0 + ROW);
     }
 }

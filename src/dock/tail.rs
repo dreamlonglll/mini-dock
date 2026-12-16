@@ -38,7 +38,7 @@ const LINE: f32 = 8.5;
 /// 一个按钮对鼠标的反应。
 pub struct Touch {
     pub hover: Spring,
-    press: Spring,
+    pub press: Spring,
 }
 
 impl Touch {

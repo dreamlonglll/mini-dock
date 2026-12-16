@@ -3,7 +3,7 @@
 //! 画面由 DWM 直接画，我们不截屏；圆角、缩放和淡入都在合成器里完成，不占界面线程。
 
 use windows::{
-    UI::Composition::{Compositor, ContainerVisual, Desktop::DesktopWindowTarget},
+    UI::Composition::{Compositor, ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual},
     Win32::{
         Foundation::{E_NOTIMPL, HWND, RECT, SIZE},
         Graphics::DirectComposition::IDCompositionDesktopDevice,
@@ -25,6 +25,7 @@ const STAGE_CLASS: PCWSTR = w!("MiniDockStage");
 pub struct Stage {
     window: HWND,
     target: DesktopWindowTarget,
+    root: ContainerVisual,
     device: IDCompositionDesktopDevice,
     /// 取不到画面的为空，那张卡片上就只有应用图标
     cards: Vec<Option<Card>>,
@@ -32,6 +33,7 @@ pub struct Stage {
 
 struct Card {
     visual: ContainerVisual,
+    backing: SpriteVisual,
     _picture: Picture,
 }
 
@@ -69,12 +71,13 @@ impl Stage {
                     SWP_NOACTIVATE,
                 )?;
             }
-            Ok((target, cards))
+            Ok((target, root, cards))
         };
         match build() {
-            Ok((target, cards)) => Ok(Self {
+            Ok((target, root, cards)) => Ok(Self {
                 window,
                 target,
+                root,
                 device,
                 cards,
             }),
@@ -120,6 +123,22 @@ impl Stage {
         card.visual.SetOpacity(alpha.clamp(0.0, 1.0))
     }
 
+    /// 第 `index` 个窗口是不是快要关了。窗口一没，画面就是空的，先撤掉底下垫的黑，免得露出一块黑来。
+    pub fn set_fading(&self, index: usize, fading: bool) -> Result<()> {
+        match self.cards.get(index) {
+            Some(Some(card)) => card.backing.SetIsVisible(!fading),
+            _ => Ok(()),
+        }
+    }
+
+    /// 撤掉第 `index` 张画面，其余的编号不变。
+    pub fn remove(&mut self, index: usize) -> Result<()> {
+        match self.cards.get_mut(index).and_then(Option::take) {
+            Some(card) => self.root.Children()?.Remove(&card.visual),
+            None => Ok(()),
+        }
+    }
+
     pub fn commit(&self) -> Result<()> {
         // SAFETY: 设备有效
         unsafe { self.device.Commit() }
@@ -163,6 +182,7 @@ impl Card {
         children.InsertAtTop(&picture.wrap(device)?)?;
         Ok(Self {
             visual,
+            backing,
             _picture: picture,
         })
     }

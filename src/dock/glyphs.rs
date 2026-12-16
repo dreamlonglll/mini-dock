@@ -1,8 +1,9 @@
 //! 自己画的图标：开始徽标、展开箭头，以及网络、音量、电量。
 
 use gpui::{
-    App, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions,
-    TransformationMatrix, Window, hsla, linear_color_stop, linear_gradient, point, px,
+    App, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, SharedString,
+    StrokeOptions, TransformationMatrix, Window, hsla, linear_color_stop, linear_gradient, point,
+    px,
 };
 
 use super::paint::{Palette, square};
@@ -61,6 +62,24 @@ pub fn chevron(
             Ok(path) => window.paint_path(path, color.opacity(alpha)),
             Err(error) => log::error!("画展开箭头失败：{error}"),
         }
+    }
+}
+
+/// 关闭按钮上的叉，`reach` 是从中心到四个角的横向距离。
+pub fn cross(center: Point<Pixels>, reach: f32, color: Hsla, window: &mut Window) {
+    let style = PathStyle::Stroke(StrokeOptions {
+        line_width: reach * 0.26,
+        line_cap: LineCap::Round,
+        ..StrokeOptions::default()
+    });
+    let mut path = PathBuilder::default().with_style(style);
+    for (x, y) in [(reach, reach), (reach, -reach)] {
+        path.move_to(center - point(px(x), px(y)));
+        path.line_to(center + point(px(x), px(y)));
+    }
+    match path.build() {
+        Ok(path) => window.paint_path(path, color),
+        Err(error) => log::error!("画关闭按钮失败：{error}"),
     }
 }
 

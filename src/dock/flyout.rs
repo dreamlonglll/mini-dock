@@ -51,6 +51,8 @@ pub struct Core {
     /// 1 完全展开，0 看不见
     shown: Spring,
     last_frame: Option<Instant>,
+    /// 从它上面又弹出了菜单，这期间前台在菜单那里，不能因此收起来
+    pub pinned: bool,
     _activation: Subscription,
 }
 
@@ -66,7 +68,7 @@ impl Core {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let activation = cx.observe_window_activation(window, |view: &mut V, window, cx| {
-            if !window.is_window_active() {
+            if !window.is_window_active() && !view.core().pinned {
                 view.close(cx);
             }
         });
@@ -92,6 +94,7 @@ impl Core {
             speed: host.speed,
             shown,
             last_frame: None,
+            pinned: false,
             _activation: activation,
         }
     }
@@ -253,7 +256,7 @@ impl Opened {
 }
 
 /// 在屏幕上的位置，物理像素。
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Place {
     /// 整个窗口，包括投影
     pub frame: RECT,
