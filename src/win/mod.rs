@@ -5,6 +5,7 @@ mod glass;
 pub mod icons;
 mod listen;
 pub mod live;
+pub mod media;
 pub mod monitor;
 pub mod peek;
 pub mod popup;

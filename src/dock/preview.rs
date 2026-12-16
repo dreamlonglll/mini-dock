@@ -1,7 +1,7 @@
 //! 鼠标在应用的图标上停一会儿，或者它开着几个窗口时点一下图标，就在上方展开每个窗口的实时画面，点哪个切到哪个。
 //!
 //! 操作和系统任务栏的预览一样：指着卡片时右上角有关闭按钮，中键也能关，右键弹出窗口的菜单。关掉一个，其余的
-//! 滑过去补位，预览接着开着。鼠标在一张卡片上多停一会儿，屏幕上就只留那个窗口，见 [`Peek`]。
+//! 滑过去补位，预览接着开着。应用正在放音乐或视频的话，下面还有一排播放按钮。鼠标在一张卡片上多停一会儿，屏幕上就只留那个窗口，见 [`Peek`]。
 //!
 //! 面板从图标那里长出来，卡片离图标近的先到，远的跟上；收起时整体一起走，不再排队。键盘选择直接跳过去，不做动画。
 //! 画面由 [`Stage`] 摆在面板上面，每一帧都和卡片用同一个 [`Form`]。怎么弹出来、怎么收起见 [`super::flyout`]。
@@ -28,6 +28,7 @@ use super::{
 use crate::{
     motion::{self, Spring, Tick},
     win::{
+        media::{Control, Media},
         monitor::Monitor,
         peek::Peek,
         shell::{self, Action, App, Event, Shell},
@@ -53,6 +54,8 @@ const FONT: f32 = 12.0;
 const CLOSE: f32 = 24.0;
 const CLOSE_INSET: f32 = 4.0;
 const CROSS: f32 = 4.0;
+/// 播放按钮的边长
+const BUTTON: f32 = 32.0;
 /// 卡片之间，和面板四周
 const GAP: f32 = 4.0;
 const PADDING: f32 = 6.0;
@@ -132,11 +135,17 @@ enum Part {
     Close,
 }
 
+/// 面板上能点的地方。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spot {
+    Card(usize, Part),
+    Control(Control),
+}
+
 /// 按下后还没松开。
 struct Press {
     button: MouseButton,
-    card: usize,
-    part: Part,
+    spot: Spot,
 }
 
 pub struct PreviewView {
@@ -153,11 +162,15 @@ pub struct PreviewView {
     cards: Vec<Card>,
     /// 窗口已经关了，正在淡出的
     leaving: Vec<(Card, Slot)>,
+    /// 应用的播放状态，打开时没在放的为空
+    media: Option<Media>,
+    /// 各个播放按钮，顺序同 [`Control::ALL`]
+    controls: [Touch; 3],
     /// 面板的左、上、右三条边离自己的位置还差多远
     edges: [Spring; 3],
     /// 各窗口的画面。取不到时卡片上只有应用图标
     stage: Option<Stage>,
-    hot: Option<(usize, Part)>,
+    hot: Option<Spot>,
     /// 鼠标在面板里的位置。改用键盘选之后为空，直到鼠标再动
     pointer: Option<Point<Pixels>>,
     press: Option<Press>,
@@ -174,6 +187,7 @@ pub struct PreviewView {
 pub fn open(
     app: &App,
     marks: &Marks,
+    media: Option<Media>,
     icon: RECT,
     shell: Shell,
     host: Host,
@@ -187,7 +201,8 @@ pub fn open(
         shell::size(*window).map_or(16.0 / 9.0, |(width, height)| width as f32 / height as f32)
     };
     let ratios: Vec<f32> = windows.iter().map(ratio).collect();
-    let grid = Grid::new(&ratios, room(icon, &monitor));
+    let bar = if media.is_some() { GAP + BUTTON } else { 0.0 };
+    let grid = Grid::new(&ratios, room(icon, &monitor), bar);
     let place = place(grid.panel.size, icon, &monitor);
     let middle = (icon.left + icon.right) / 2;
     let origin = (middle.clamp(place.panel.left, place.panel.right), icon.top);
@@ -241,6 +256,8 @@ pub fn open(
             grid,
             cards,
             leaving: Vec::new(),
+            media,
+            controls: [Touch::new(), Touch::new(), Touch::new()],
             edges: [Spring::at(0.0); 3],
             stage: None,
             hot: None,
@@ -298,6 +315,26 @@ impl PreviewView {
         reaches(at, panel, self.icon)
     }
 
+    /// 播放状态变了。打开时没有按钮的不再加上，免得面板忽然变高。
+    pub fn set_media(&mut self, all: &[Media], cx: &mut Context<Self>) {
+        if let Some(media) = &mut self.media {
+            match Media::of(&self.app, all) {
+                Some(now) => media.clone_from(now),
+                // 播放器退出了，按钮留着，只是都按不了
+                None => media.enabled.clear(),
+            }
+            cx.notify();
+        }
+    }
+
+    /// 指着或者用键盘选中的卡片。
+    fn selected(&self) -> Option<usize> {
+        match self.hot {
+            Some(Spot::Card(index, _)) => Some(index),
+            _ => None,
+        }
+    }
+
     /// 应用的窗口变了：关掉的撤下来，其余的补位，一个都不剩就收起。新开的不管，下次展开再显示。
     pub fn sync(&mut self, apps: &[App], cx: &mut Context<Self>) {
         let app = apps.iter().find(|app| app.id == self.app.id);
@@ -309,7 +346,7 @@ impl PreviewView {
         if !self.cards.iter().any(stays) {
             return self.close(cx);
         }
-        let selected = self.hot.map(|(index, _)| self.cards[index].window);
+        let selected = self.selected().map(|index| self.cards[index].window);
         let cards = std::mem::take(&mut self.cards);
         let slots = std::mem::take(&mut self.grid.slots);
         let mut before = Vec::new();
@@ -350,8 +387,10 @@ impl PreviewView {
             card.shift[1].nudge(by.y.into());
         }
         self.press = None;
-        let index = selected.and_then(|window| self.cards.iter().position(|c| c.window == window));
-        self.hot = index.map(|index| (index, Part::Body));
+        if let Some(window) = selected {
+            let index = self.cards.iter().position(|card| card.window == window);
+            self.hot = index.map(|index| Spot::Card(index, Part::Body));
+        }
         cx.notify();
     }
 
@@ -439,17 +478,25 @@ impl PreviewView {
     fn aim(&mut self, inside: bool) {
         // 开着菜单的时候，一直亮着菜单所属的那张
         if let Some(pointer) = self.pointer.filter(|_| !self.core.pinned) {
-            self.hot = inside.then(|| self.grid.part_at(pointer)).flatten();
+            self.hot = inside.then(|| self.spot_at(pointer)).flatten();
         }
+    }
+
+    /// 面板里的 `at` 处是什么，现在按不了的播放按钮不算。
+    fn spot_at(&self, at: Point<Pixels>) -> Option<Spot> {
+        if let Some((index, part)) = self.grid.part_at(at) {
+            return Some(Spot::Card(index, part));
+        }
+        let mut enabled = self.media.iter().flat_map(|media| &media.enabled);
+        let control = enabled.find(|control| button(self.grid.panel, **control).contains(&at));
+        control.map(|control| Spot::Control(*control))
     }
 
     /// 鼠标看着的窗口换了的话，过一会儿跟着透视它。用键盘选的不算，按得快时整个屏幕会一直闪。
     fn gaze(&mut self, window: &Window, cx: &mut Context<Self>) {
         let looks = self.core.is_open() && !self.core.pinned && self.pointer.is_some();
-        let card = self
-            .hot
-            .filter(|_| looks)
-            .map(|(index, _)| &self.cards[index]);
+        let card = self.selected().filter(|_| looks);
+        let card = card.map(|index| &self.cards[index]);
         let card = card.filter(|card| card.closing.is_none());
         let gazed = card.map(|card| card.window);
         if self.gazed == gazed {
@@ -500,7 +547,15 @@ impl PreviewView {
         self.aim(true);
         cx.notify();
         self.press = None;
-        let Some((index, part)) = self.hot else {
+        let Some(spot) = self.hot else {
+            return;
+        };
+        let press = Press {
+            button: event.button,
+            spot,
+        };
+        let Spot::Card(index, _) = spot else {
+            self.press = Some(press);
             return;
         };
         let window = self.cards[index].window;
@@ -520,27 +575,28 @@ impl PreviewView {
             let _ = self.core.events.send(Event::OpenWindowMenu { at, window });
             return;
         }
-        self.press = Some(Press {
-            button: event.button,
-            card: index,
-            part,
-        });
+        self.press = Some(press);
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let press = self.press.take_if(|press| press.button == event.button);
         cx.notify();
-        let over = self.grid.part_at(self.core.within(event.position));
+        let over = self.spot_at(self.core.within(event.position));
         // 按下之后滑到别处再松开，是反悔了
-        let Some(Press { button, card, part }) =
-            press.filter(|press| over == Some((press.card, press.part)) && self.core.is_open())
-        else {
+        let press = press.filter(|press| over == Some(press.spot) && self.core.is_open());
+        let Some(Press { button, spot }) = press else {
             return;
         };
-        match (button, part) {
-            (MouseButton::Left, Part::Body) => self.choose(card, cx),
-            (MouseButton::Left, Part::Close) | (MouseButton::Middle, _) => {
-                self.shut(self.cards[card].window, cx);
+        match (button, spot) {
+            (MouseButton::Left, Spot::Card(index, Part::Body)) => self.choose(index, cx),
+            (MouseButton::Left, Spot::Card(index, Part::Close))
+            | (MouseButton::Middle, Spot::Card(index, _)) => {
+                self.shut(self.cards[index].window, cx);
+            }
+            (MouseButton::Left, Spot::Control(control)) => {
+                if let Some(media) = self.media.clone() {
+                    let _ = self.core.events.send(Event::Control(media, control));
+                }
             }
             _ => {}
         }
@@ -550,7 +606,7 @@ impl PreviewView {
         if !self.core.is_open() {
             return;
         }
-        let selected = self.hot.map(|(index, _)| index);
+        let selected = self.selected();
         match event.keystroke.key.as_str() {
             "enter" | "space" => {
                 if let Some(index) = selected {
@@ -574,8 +630,8 @@ impl PreviewView {
 
     /// 按键很密，底色直接跳过去。
     fn step(&mut self, key: &str) {
-        let index = self.grid.neighbor(self.hot.map(|(index, _)| index), key);
-        self.hot = index.map(|index| (index, Part::Body));
+        let index = self.grid.neighbor(self.selected(), key);
+        self.hot = index.map(|index| Spot::Card(index, Part::Body));
         self.pointer = None;
         for (at, card) in self.cards.iter_mut().enumerate() {
             let hot = index == Some(at);
@@ -589,11 +645,17 @@ impl PreviewView {
         for edge in &mut self.edges {
             moving |= edge.tick(motion::SHIFT, 0.1, tick);
         }
+        // 按下之后滑开，就不算按着了
+        let down = self.hot.is_some() && self.hot == self.press.as_ref().map(|press| press.spot);
         for (index, card) in self.cards.iter_mut().enumerate() {
-            let hot = self.hot.filter(|(hot, _)| *hot == index);
-            let press = self.press.as_ref();
-            let down = press.is_some_and(|press| hot == Some((press.card, press.part)));
-            moving |= card.tick(hot.map(|(_, part)| part), down, tick);
+            let part = match self.hot {
+                Some(Spot::Card(hot, part)) if hot == index => Some(part),
+                _ => None,
+            };
+            moving |= card.tick(part, part.is_some() && down, tick);
+        }
+        for (touch, control) in self.controls.iter_mut().zip(Control::ALL) {
+            moving |= touch.tick(self.hot == Some(Spot::Control(control)), down, tick);
         }
         let stage = &mut self.stage;
         self.leaving.retain_mut(|(card, _)| {
@@ -699,7 +761,8 @@ impl PreviewView {
             .stage
             .as_ref()
             .is_some_and(|stage| stage.has(card.picture));
-        let hot = self.hot.map(|(index, _)| self.cards[index].window) == Some(card.window);
+        let selected = self.selected().map(|index| self.cards[index].window);
+        let hot = selected == Some(card.window);
         div()
             .id(card.window as usize)
             .role(Role::ListBoxOption)
@@ -799,6 +862,52 @@ impl PreviewView {
     }
 }
 
+impl PreviewView {
+    /// 播放按钮，跟着面板走。放着还是停着直接换图：那是用来看的，不做动画。
+    fn render_control(
+        &self,
+        media: &Media,
+        (touch, control): (&Touch, Control),
+        pose: &Pose,
+        palette: paint::Palette,
+    ) -> impl IntoElement {
+        let bounds = button(self.panel(), control);
+        let corner = pose.at(bounds.origin);
+        let ink = palette.sheet().ink;
+        let enabled = media.enabled.contains(&control);
+        let color = ink.opacity(if enabled { 0.9 } else { 0.3 });
+        let shrunk = 1.0 - (1.0 - motion::PRESSED_DETAIL) * touch.press.value();
+        let unit = pose.scale * shrunk;
+        let playing = media.playing;
+        let (id, label) = match control {
+            Control::Previous => ("previous", "上一首"),
+            Control::Toggle if playing => ("toggle", "暂停"),
+            Control::Toggle => ("toggle", "播放"),
+            Control::Next => ("next", "下一首"),
+        };
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .absolute()
+            .left(corner.x)
+            .top(corner.y)
+            .size(pose.size(BUTTON))
+            .rounded(pose.size(CARD_RADIUS))
+            .bg(ink.opacity(touch.tint()))
+            .opacity(pose.alpha)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        glyphs::playback(bounds.center(), unit, control, playing, color, window);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 鼠标走得快的话，离开窗口之前最后报告的位置还在卡片上
@@ -829,6 +938,11 @@ impl Render for PreviewView {
             .shown()
             .map(|(card, slot)| self.render_card(card, slot, &pose, palette));
         let cards: Vec<_> = cards.collect();
+        let controls = self.media.iter().flat_map(|media| {
+            let controls = self.controls.iter().zip(Control::ALL);
+            controls.map(|control| self.render_control(media, control, &pose, palette))
+        });
+        let controls: Vec<_> = controls.collect();
 
         let mouse = flyout::mouse(Self::mouse_moved, Self::mouse_down, Self::mouse_up, cx);
         div()
@@ -842,6 +956,7 @@ impl Render for PreviewView {
             .child(mouse.absolute().size_full())
             .child(panel)
             .children(cards)
+            .children(controls)
     }
 }
 
@@ -866,6 +981,20 @@ impl Form {
             alpha: pose.alpha * entered * strength,
         }
     }
+}
+
+/// 播放按钮 `control` 在面板 `panel` 里的位置：贴着底边居中排成一排。
+fn button(panel: Bounds<Pixels>, control: Control) -> Bounds<Pixels> {
+    let side = match control {
+        Control::Previous => -1.0,
+        Control::Toggle => 0.0,
+        Control::Next => 1.0,
+    };
+    let center = point(
+        panel.center().x + px(side * (BUTTON + GAP)),
+        panel.bottom() - px(PADDING + BUTTON * 0.5),
+    );
+    Bounds::centered_at(center, size(px(BUTTON), px(BUTTON)))
 }
 
 /// 把 `card` 挪进 `panel` 的左、右、上三边之内，本来就在里面的不动。
@@ -893,6 +1022,8 @@ struct Grid {
     /// 每排几张，画面多高
     per: usize,
     height: f32,
+    /// 卡片下面留给播放按钮的高度，没有的话是零
+    bar: f32,
 }
 
 fn cells(ratios: &[f32]) -> Vec<f32> {
@@ -906,13 +1037,14 @@ fn row_width(cells: &[f32], height: f32) -> f32 {
 }
 
 impl Grid {
-    /// 把宽高比为 `ratios` 的几个窗口摆进 `room` 这么大的地方。
-    fn new(ratios: &[f32], room: Size<Pixels>) -> Self {
+    /// 把宽高比为 `ratios` 的几个窗口摆进 `room` 这么大的地方，下面留出 `bar` 这么高。
+    fn new(ratios: &[f32], room: Size<Pixels>, bar: f32) -> Self {
         let cells = cells(ratios);
         // 每排 `per` 张时，画面最高能有多高
         let fitting = |per: usize| {
             let rows = cells.len().div_ceil(per) as f32;
-            let tall = (f32::from(room.height) - PADDING * 2.0 + GAP) / rows - GAP - HEAD - PAD;
+            let tall = f32::from(room.height) - bar - PADDING * 2.0 + GAP;
+            let tall = tall / rows - GAP - HEAD - PAD;
             let wide = cells.chunks(per).map(|row| {
                 let fixed = row_width(row, 0.0);
                 (f32::from(room.width) - fixed) / row.iter().sum::<f32>()
@@ -930,12 +1062,12 @@ impl Grid {
                 break;
             }
         }
-        Self::lay(ratios, best.0, best.1.max(TINY).floor())
+        Self::lay(ratios, best.0, best.1.max(TINY).floor(), bar)
     }
 
     /// 少了几张之后重新摆，大小和每排几张都不变：补位时只有位置在动，也不会比原来占的地方大。
     fn without(&self, ratios: &[f32]) -> Self {
-        Self::lay(ratios, self.per, self.height)
+        Self::lay(ratios, self.per, self.height, self.bar)
     }
 
     /// 整体挪到以 `origin` 为左上角。
@@ -947,7 +1079,7 @@ impl Grid {
         self
     }
 
-    fn lay(ratios: &[f32], per: usize, height: f32) -> Self {
+    fn lay(ratios: &[f32], per: usize, height: f32, bar: f32) -> Self {
         let cells = cells(ratios);
         let widest = cells.chunks(per).map(|row| row_width(row, height));
         let widest = widest.fold(0.0, f32::max);
@@ -971,12 +1103,13 @@ impl Grid {
             }
         }
         let rows = cells.len().div_ceil(per) as f32;
-        let tall = PADDING * 2.0 + (HEAD + height + PAD + GAP) * rows - GAP;
+        let tall = PADDING * 2.0 + (HEAD + height + PAD + GAP) * rows - GAP + bar;
         Self {
             panel: Bounds::new(Point::default(), size(px(widest), px(tall))),
             slots,
             per,
             height,
+            bar,
         }
     }
 
@@ -1110,7 +1243,7 @@ mod tests {
     }
 
     fn grid(ratios: &[f32]) -> Grid {
-        Grid::new(ratios, room(icon(-1280), &MONITOR))
+        Grid::new(ratios, room(icon(-1280), &MONITOR), 0.0)
     }
 
     fn rows(grid: &Grid) -> usize {
@@ -1230,6 +1363,32 @@ mod tests {
         // 面板比它还窄时对齐左边
         let narrow = Bounds::new(panel.origin, size(px(120.0), px(170.0)));
         assert_eq!(keep_inside(card(390.0), narrow), card(60.0));
+    }
+
+    #[test]
+    fn 播放按钮在卡片下面且不超出屏幕() {
+        let room = room(icon(-1280), &MONITOR);
+        for count in 1..=40 {
+            let ratios = vec![WIDESCREEN; count];
+            let grid = Grid::new(&ratios, room, GAP + BUTTON);
+            check(&grid, &ratios);
+            assert!(grid.panel.size.height <= room.height);
+            let cards = grid.slots.iter().map(|slot| slot.card.bottom());
+            let bottom = cards.fold(px(0.0), Pixels::max);
+            let buttons = Control::ALL.map(|control| button(grid.panel, control));
+            assert!(buttons[0].top() >= bottom + px(GAP) - px(0.01));
+            assert_eq!(buttons[0].bottom(), grid.panel.bottom() - px(PADDING));
+            assert!(
+                buttons[0].right() < buttons[1].left() && buttons[1].right() < buttons[2].left()
+            );
+        }
+        // 最窄的面板也放得下
+        let narrow = Grid::new(&[0.3], room, GAP + BUTTON).panel;
+        let (first, last) = (
+            button(narrow, Control::Previous),
+            button(narrow, Control::Next),
+        );
+        assert!(first.left() >= px(PADDING) && last.right() <= narrow.right() - px(PADDING));
     }
 
     #[test]

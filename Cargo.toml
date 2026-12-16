@@ -27,6 +27,7 @@ version = "0.62"
 features = [
     "Foundation",
     "Graphics_Effects",
+    "Media_Control",
     "System",
     "UI_Composition_Desktop",
     "UI_ViewManagement",

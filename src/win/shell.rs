@@ -42,6 +42,7 @@ use windows::{
 
 use super::{
     ex_style, icons, is_dock, live,
+    media::{Control, Media},
     monitor::{self, Monitor},
     system::Status,
     tray::{Marks, TrayIcon},
@@ -61,6 +62,10 @@ pub enum Event {
     Tray(Vec<TrayIcon>),
     /// 角标或请求注意有变化
     Marks(Marks),
+    /// 哪些程序在放音乐或视频、放着还是停着有变化
+    Media(Vec<Media>),
+    /// 在窗口预览上按了播放按钮
+    Control(Media, Control),
     /// 时钟、网络、音量或电量有变化
     Status(Status),
     /// 开始菜单打开或关上了

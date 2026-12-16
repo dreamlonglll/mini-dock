@@ -1,4 +1,4 @@
-//! 自己画的图标：开始徽标、展开箭头，以及网络、音量、电量。
+//! 自己画的图标：开始徽标、展开箭头、播放按钮，以及网络、音量、电量。
 
 use gpui::{
     App, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, SharedString,
@@ -7,7 +7,10 @@ use gpui::{
 };
 
 use super::paint::{Palette, square};
-use crate::win::system::{Battery, Network, Volume};
+use crate::win::{
+    media::Control,
+    system::{Battery, Network, Volume},
+};
 
 /// 四格徽标，`side` 是它所在的图标格子的边长。
 pub fn logo(center: Point<Pixels>, side: f32, palette: Palette, window: &mut Window) {
@@ -80,6 +83,41 @@ pub fn cross(center: Point<Pixels>, reach: f32, color: Hsla, window: &mut Window
     match path.build() {
         Ok(path) => window.paint_path(path, color),
         Err(error) => log::error!("画关闭按钮失败：{error}"),
+    }
+}
+
+/// 上一首、播放或暂停、下一首，约占边长 10 个 `unit` 的方格。
+pub fn playback(
+    center: Point<Pixels>,
+    unit: f32,
+    control: Control,
+    playing: bool,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let bar = |left: f32, right: f32| vec![(left, -4.8), (right, -4.8), (right, 4.8), (left, 4.8)];
+    // 三角的重心偏左，往右挪一点看着才居中
+    let shapes = match control {
+        Control::Toggle if playing => vec![bar(-4.2, -1.4), bar(1.4, 4.2)],
+        Control::Toggle => vec![vec![(-3.4, -5.2), (5.2, 0.0), (-3.4, 5.2)]],
+        Control::Previous | Control::Next => {
+            vec![vec![(-5.0, -4.8), (2.8, 0.0), (-5.0, 4.8)], bar(3.2, 5.0)]
+        }
+    };
+    let side = if control == Control::Previous {
+        -1.0
+    } else {
+        1.0
+    };
+    let mut path = PathBuilder::fill();
+    for shape in shapes {
+        let corners = shape.iter();
+        let corners = corners.map(|(x, y)| center + point(px(x * side * unit), px(y * unit)));
+        path.add_polygon(&corners.collect::<Vec<_>>(), true);
+    }
+    match path.build() {
+        Ok(path) => window.paint_path(path, color),
+        Err(error) => log::error!("画播放按钮失败：{error}"),
     }
 }
 

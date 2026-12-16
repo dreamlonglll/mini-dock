@@ -32,6 +32,7 @@ use settings::SettingsView;
 use win::{
     edge::{self, Edge},
     live,
+    media::{Media, Player},
     monitor::{self, Monitor},
     popup::Popup,
     shell::{self, Action, Event, Shell},
@@ -82,6 +83,7 @@ fn main() -> Result<()> {
     let shell = Shell::start(events.clone())?;
     let tray = Tray::start(events.clone())?;
     let system = System::start(events.clone())?;
+    let player = Player::start(events.clone())?;
 
     gpui::application()
         .with_assets(gpui::assets::Assets)
@@ -93,6 +95,7 @@ fn main() -> Result<()> {
                     shell,
                     tray,
                     system,
+                    player,
                     taskbar,
                     config,
                     config_path,
@@ -105,6 +108,7 @@ fn main() -> Result<()> {
                     foreground: 0,
                     tray_icons: Vec::new(),
                     marks: Marks::new(),
+                    media: Vec::new(),
                     status: Status::default(),
                     start_menu: false,
                     ready: false,
@@ -157,6 +161,7 @@ struct Docks {
     shell: Shell,
     tray: Tray,
     system: System,
+    player: Player,
     taskbar: Taskbar,
     config: Config,
     config_path: PathBuf,
@@ -172,6 +177,7 @@ struct Docks {
     foreground: isize,
     tray_icons: Vec<TrayIcon>,
     marks: Marks,
+    media: Vec<Media>,
     status: Status,
     start_menu: bool,
     /// 第一批应用、托盘图标和系统状态到齐了，或者等够了。在这之前 dock 留在屏幕外：早早升上来的话，
@@ -235,6 +241,16 @@ impl Docks {
                     self.marks = marks;
                     self.each(cx, |view, docks, cx| view.set_marks(&docks.marks, cx));
                 }
+                Event::Media(media) => {
+                    self.media = media;
+                    if let Some((_, Opened::Preview(window))) = &self.flyout {
+                        // 已经关了的更新会失败
+                        let _ = cx.update(|cx| {
+                            window.update(cx, |view, _, cx| view.set_media(&self.media, cx))
+                        });
+                    }
+                }
+                Event::Control(media, control) => self.player.press(&media, control),
                 Event::Status(status) => {
                     self.status = status;
                     self.each(cx, |view, docks, cx| view.set_status(&docks.status, cx));
@@ -508,13 +524,15 @@ impl Docks {
             y: (icon.top + icon.bottom) / 2,
         };
         let (marks, shell) = (self.marks.clone(), self.shell.clone());
+        let media = Media::of(&app, &self.media).filter(|media| !media.enabled.is_empty());
+        let media = media.cloned();
         self.open_flyout(at, cx, |host, cx| {
             let host = Host {
                 quiet,
                 settled,
                 ..host
             };
-            let window = preview::open(&app, &marks, icon, shell, host, cx)?;
+            let window = preview::open(&app, &marks, media, icon, shell, host, cx)?;
             Ok(Opened::Preview(window))
         })
     }
