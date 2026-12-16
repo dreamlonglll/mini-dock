@@ -84,7 +84,7 @@ pub fn process(window: HWND) -> u32 {
     process
 }
 
-/// 是不是任务栏。参数只会是 Explorer 的窗口。
+/// 是不是任务栏。只看类名，托盘线程的替身也算，不过它从不显示。
 pub fn is_taskbar(window: HWND) -> bool {
     let class = shell::class_name(window);
     class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"

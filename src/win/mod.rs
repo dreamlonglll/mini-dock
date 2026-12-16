@@ -3,7 +3,7 @@
 mod glass;
 pub mod icons;
 mod listen;
-mod live;
+pub mod live;
 pub mod monitor;
 pub mod popup;
 pub mod shell;

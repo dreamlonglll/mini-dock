@@ -40,7 +40,7 @@ use windows::{
 
 use super::{
     glass::{self, Glass},
-    live, set_composition_attribute,
+    set_composition_attribute,
     shell::Event,
     taskbar_created,
 };
@@ -161,7 +161,6 @@ impl Layers {
             set_attribute(surface, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
             set_attribute(surface, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
             clear_accent(surface);
-            live::exclude(surface);
             // 归底板所有，系统会一直让它待在底板之上；但改所有者不会重排现有顺序，先摆好一次
             SetWindowLongPtrW(surface, GWLP_HWNDPARENT, plate.0 as isize);
             SetWindowPos(

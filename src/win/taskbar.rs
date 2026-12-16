@@ -29,7 +29,7 @@ use super::listen;
 use guard::Guard;
 use native::Record;
 
-pub use native::{explorer, process, responds};
+pub use native::{explorer, is_taskbar, process, responds};
 
 /// 要不要藏，wParam 是真假
 const SET_HIDDEN: u32 = WM_APP + 1;

@@ -14,7 +14,10 @@ use gpui::RenderImage;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromWindow},
+        Graphics::{
+            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::{MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromWindow},
+        },
         Storage::{
             EnhancedStorage::PKEY_AppUserModel_ID, Packaging::Appx::GetApplicationUserModelId,
         },
@@ -62,6 +65,8 @@ pub enum Event {
     Status(Status),
     /// 开始菜单打开或关上了
     StartMenu(bool),
+    /// 桌面上的窗口变了，玻璃背后的画面要跟上
+    Backdrop,
     /// 窗口层的状态变了（鼠标离开、系统外观改变），需要重画
     Redraw,
     /// 刚启动时等第一批图标等够了，不再等
@@ -222,7 +227,7 @@ fn run(events: Sender<Event>, icon_sizes: Arc<Mutex<Vec<u32>>>, ready: Sender<u3
                 REFRESH if message.hwnd.is_invalid() => with_worker(Worker::refresh),
                 BACKDROP if message.hwnd.is_invalid() => {
                     BACKDROP_QUEUED.set(false);
-                    live::refresh();
+                    with_worker(|worker| worker.survey());
                 }
                 ACTIVATE if message.hwnd.is_invalid() => activate(window),
                 MINIMIZE if message.hwnd.is_invalid() => {
@@ -348,10 +353,17 @@ impl Worker {
         self.send(Event::Foreground(self.foreground));
     }
 
+    /// 窗口有变化时让玻璃跟上。
+    fn survey(&self) {
+        if live::survey() {
+            self.send(Event::Backdrop);
+        }
+    }
+
     fn refresh(&mut self) {
         self.foreground_changed(HWND::default());
-        // 窗口刚出现时位置可能还没定，安静下来再取一次
-        live::refresh();
+        // 窗口刚出现时位置可能还没定，安静下来再看一次
+        self.survey();
         let windows = visible_windows();
 
         let fullscreen = fullscreen_monitors(&windows);
@@ -644,6 +656,22 @@ fn exclusive_monitor() -> Option<isize> {
         (exclusive && !window.is_invalid())
             .then(|| MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as isize)
     }
+}
+
+/// 窗口在屏幕上的位置，不含看不见的缩放边框。DWM 给的画面就是这么大。
+pub(super) fn frame(window: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: 全是只读查询，大小和结构体一致
+    unsafe {
+        let queried = DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        );
+        queried.or_else(|_| GetWindowRect(window, &mut rect)).ok()?;
+    }
+    Some(rect)
 }
 
 pub(super) fn activate(window: HWND) {

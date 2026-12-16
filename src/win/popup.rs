@@ -18,10 +18,7 @@ use windows::Win32::{
     },
 };
 
-use super::{
-    live,
-    surface::{clear_accent, point, set_attribute},
-};
+use super::surface::{clear_accent, point, set_attribute};
 
 /// 已经弹出来的菜单窗口。
 #[derive(Clone, Copy)]
@@ -50,7 +47,6 @@ impl Popup {
             set_attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
             set_attribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1i32);
             clear_accent(window);
-            live::exclude(window);
 
             let data = Box::into_raw(Box::new(panel));
             if !SetWindowSubclass(window, Some(popup_proc), 1, data as usize).as_bool() {

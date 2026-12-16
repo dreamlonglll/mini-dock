@@ -294,7 +294,7 @@ pub struct Glass {
 impl Glass {
     /// 创建玻璃窗口，先不显示。
     pub fn new(scale: f32) -> Result<Self> {
-        let window = create_window()?;
+        let window = create_window(GLASS_CLASS)?;
         Self::compose(window, scale).inspect_err(|_| {
             // SAFETY: 窗口刚由本线程创建，还没有别人用
             let _ = unsafe { DestroyWindow(window) };
@@ -487,10 +487,9 @@ impl Lens {
         device: &IDCompositionDesktopDevice,
         scale: f32,
     ) -> Result<Self> {
-        live::exclude(window);
-        let live = Live::new(window, device)?;
+        let live = Live::new(window, compositor, device)?;
         let raw = compositor.CreateVisualSurface()?;
-        raw.SetSourceVisual(&live.visual()?)?;
+        raw.SetSourceVisual(live.visual())?;
         let toned = compositor.CreateSpriteVisual()?;
         let cooked = compositor.CreateVisualSurface()?;
         cooked.SetSourceVisual(&toned)?;
@@ -538,7 +537,7 @@ impl Lens {
             (frame.bottom - frame.top) as f32,
         );
         if self.frame.replace(frame) != frame {
-            self.live.visual()?.SetSize(Vector2 {
+            self.live.visual().SetSize(Vector2 {
                 X: frame_width,
                 Y: frame_height,
             })?;
@@ -648,7 +647,8 @@ impl Ring {
     }
 }
 
-fn create_window() -> Result<HWND> {
+/// 内容全部由合成器画、鼠标穿透的置顶窗口，先不显示。
+pub(super) fn create_window(class: PCWSTR) -> Result<HWND> {
     extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         // SAFETY: 原样交给系统
         unsafe { DefWindowProcW(hwnd, message, w, l) }
@@ -659,10 +659,10 @@ fn create_window() -> Result<HWND> {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: instance,
-            lpszClassName: GLASS_CLASS,
+            lpszClassName: class,
             ..Default::default()
         });
-        // 内容全部由合成器画，窗口自己没有位图；鼠标穿透到下面的程序，dock 的鼠标由底板接收
+        // 窗口自己没有位图；鼠标穿透到下面，dock 的鼠标由底板接收
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW
                 | WS_EX_TOPMOST
@@ -670,7 +670,7 @@ fn create_window() -> Result<HWND> {
                 | WS_EX_NOREDIRECTIONBITMAP
                 | WS_EX_LAYERED
                 | WS_EX_TRANSPARENT,
-            GLASS_CLASS,
+            class,
             w!("mini-dock"),
             WS_POPUP,
             0,
@@ -740,7 +740,7 @@ fn hairline(scale: f32) -> f32 {
 type Engine = (Compositor, Option<IDCompositionDesktopDevice>);
 
 /// 本线程共用的合成器。它要求线程上有 DispatcherQueue，gpui 没建，这里补上。
-fn compositor() -> Result<Engine> {
+pub(super) fn compositor() -> Result<Engine> {
     thread_local! {
         static SHARED: OnceCell<(Engine, DispatcherQueueController)> = const { OnceCell::new() };
     }

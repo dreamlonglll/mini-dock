@@ -28,6 +28,7 @@ use dock::{
 use order::Order;
 use settings::SettingsView;
 use win::{
+    live,
     monitor::{self, Monitor},
     popup::Popup,
     shell::{self, Event, Shell},
@@ -212,6 +213,7 @@ impl Docks {
                         view.set_start_menu(docks.start_menu, cx);
                     });
                 }
+                Event::Backdrop => live::refresh(),
                 Event::Redraw => self.each(cx, |_, _, cx| cx.notify()),
                 Event::Waited => self.get_ready(true, cx),
                 Event::Sunk => _ = self.hide_gone(cx),
