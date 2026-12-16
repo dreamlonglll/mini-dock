@@ -28,6 +28,7 @@ use dock::{
 use order::Order;
 use settings::SettingsView;
 use win::{
+    edge::{self, Edge},
     live,
     monitor::{self, Monitor},
     popup::Popup,
@@ -40,6 +41,11 @@ use win::{
 
 /// 等这么久没有新的变化，就当停下来了
 const SETTLE: Duration = Duration::from_millis(300);
+/// 自动隐藏的 dock 出来之后，隔多久看一次鼠标还在不在。连着 [`MISSES`] 次不在就收回去：手抖滑出去一下不算
+const WATCH: Duration = Duration::from_millis(120);
+const MISSES: i32 = 3;
+/// 不是鼠标叫出来的（刚启动、正在改设置），多留这么多次，让人看得清
+const SHOWCASE: i32 = 10;
 /// 刚启动时最多等这么久就让 dock 升上来，见 [`Docks::ready`]
 const PATIENCE: Duration = Duration::from_millis(800);
 
@@ -98,6 +104,8 @@ fn main() -> Result<()> {
                     start_menu: false,
                     ready: false,
                     fullscreen: Vec::new(),
+                    edges: Vec::new(),
+                    revealed: Vec::new(),
                     open: Vec::new(),
                     menu: None,
                     settings: None,
@@ -162,6 +170,10 @@ struct Docks {
     /// 途中会忽然变宽
     ready: bool,
     fullscreen: Vec<isize>,
+    /// 各屏的底边，自动隐藏时等鼠标来碰
+    edges: Vec<Edge>,
+    /// 自动隐藏时，哪些屏幕（HMONITOR）上的 dock 出来了，以及还能容忍几次鼠标不在
+    revealed: Vec<(isize, i32)>,
     open: Vec<(Monitor, WindowHandle<DockView>)>,
     /// 最近一次弹出的右键菜单，和它所在的屏幕（HMONITOR）。可能已经关了
     menu: Option<(isize, WindowHandle<MenuView>)>,
@@ -217,6 +229,8 @@ impl Docks {
                 Event::Redraw => self.each(cx, |_, _, cx| cx.notify()),
                 Event::Waited => self.get_ready(true, cx),
                 Event::Sunk => _ = self.hide_gone(cx),
+                Event::Touched(monitor) => self.reveal(&[monitor], MISSES, cx),
+                Event::Watch => self.watch(cx),
                 Event::Relayout => {
                     // 一次改动会从每块底板各来一份通知，等系统摆完再处理，并去掉多余的
                     self.relayouts += 1;
@@ -267,6 +281,12 @@ impl Docks {
         } else {
             self.place(cx);
             self.refresh_docks(cx);
+        }
+        if self.config.dock.auto_hide {
+            // 出来亮个相：看得到刚改的效果，也看得到它会收到哪里去
+            self.showcase(cx);
+        } else {
+            self.update_visibility(true, cx);
         }
 
         // 停手一会儿再落盘和重取图标
@@ -381,14 +401,17 @@ impl Docks {
 
     /// 菜单开着时，弹出它的那个 dock 停在原样，别的照常。
     fn hold_docks(&self, cx: &AsyncApp) {
-        let shown = self
-            .menu
-            .as_ref()
-            .filter(|(_, menu)| cx.update(|cx| menu.read(cx).is_ok_and(MenuView::is_open)));
-        let shown = shown.map(|(monitor, _)| *monitor);
+        let shown = self.shown_menu(cx);
         self.each_on(cx, |monitor, view, cx| {
             view.set_menu(shown == Some(monitor.handle), cx);
         });
+    }
+
+    /// 哪块屏幕上的 dock 开着菜单。
+    fn shown_menu(&self, cx: &AsyncApp) -> Option<isize> {
+        let (monitor, menu) = self.menu.as_ref()?;
+        cx.update(|cx| menu.read(cx).is_ok_and(MenuView::is_open))
+            .then_some(*monitor)
     }
 
     fn show_apps(&mut self, cx: &AsyncApp) {
@@ -432,6 +455,7 @@ impl Docks {
     }
 
     fn close(&mut self, cx: &AsyncApp) {
+        self.edges.clear();
         for (_, window) in self.open.drain(..) {
             // 底板要在 gpui 的 update 之外销毁，所以先取出来
             let layers = cx.update(|cx| {
@@ -481,6 +505,10 @@ impl Docks {
         self.close(cx);
         let plays = self.plays(cx);
         for monitor in self.wanted_monitors() {
+            match Edge::new(&monitor, self.events.clone()) {
+                Ok(edge) => self.edges.push(edge),
+                Err(error) => log::error!("在 {monitor:?} 上创建底边窗口失败：{error}"),
+            }
             match self.open_dock(monitor, plays, cx) {
                 Ok(window) => self.open.push((monitor, window)),
                 Err(error) => log::error!("在 {monitor:?} 上创建 dock 失败：{error:#}"),
@@ -559,12 +587,20 @@ impl Docks {
         if !self.ready && (waited || !missing) {
             self.ready = true;
             self.update_visibility(true, cx);
+            self.showcase(cx);
         }
     }
 
     /// 给全屏程序让位，或者回来。`animate` 为真时从屏幕底边滑进滑出，为假时直接就位。
     fn update_visibility(&self, animate: bool, cx: &AsyncApp) {
-        let visible = |monitor: &Monitor| self.ready && !self.fullscreen.contains(&monitor.handle);
+        let free = |monitor: isize| self.ready && !self.fullscreen.contains(&monitor);
+        let shown = |monitor: isize| {
+            !self.config.dock.auto_hide || self.revealed.iter().any(|(m, _)| *m == monitor)
+        };
+        let visible = |monitor: &Monitor| free(monitor.handle) && shown(monitor.handle);
+        for edge in &self.edges {
+            edge.set_active(free(edge.monitor) && !shown(edge.monitor));
+        }
         self.each_on(cx, |monitor, view, cx| {
             view.set_visible(visible(monitor), animate, cx);
         });
@@ -579,6 +615,67 @@ impl Docks {
             let limit = SINK_LIMIT.div_f32(self.config.animation.speed);
             self.remind(limit, Event::Sunk, cx);
         }
+    }
+
+    /// 自动隐藏时让这些屏幕上的 dock 出来，鼠标连着 `patience` 次不在就收回去。已经出来的重新算。
+    fn reveal(&mut self, monitors: &[isize], patience: i32, cx: &AsyncApp) {
+        let idle = self.revealed.is_empty();
+        self.revealed.retain(|(m, _)| !monitors.contains(m));
+        self.revealed
+            .extend(monitors.iter().map(|m| (*m, patience)));
+        self.update_visibility(true, cx);
+        if idle && !self.revealed.is_empty() {
+            self.remind(WATCH, Event::Watch, cx);
+        }
+    }
+
+    /// 让所有 dock 出来亮个相再收回去。没开自动隐藏时本来就在。
+    fn showcase(&mut self, cx: &AsyncApp) {
+        if self.config.dock.auto_hide && self.ready {
+            let monitors: Vec<isize> = self.open.iter().map(|(m, _)| m.handle).collect();
+            self.reveal(&monitors, MISSES + SHOWCASE, cx);
+        }
+    }
+
+    /// 看看鼠标还在不在，不在了就收回去。只在有 dock 出来时才反复地看。
+    fn watch(&mut self, cx: &AsyncApp) {
+        if !self.config.dock.auto_hide {
+            self.revealed.clear();
+            return;
+        }
+        let at = edge::cursor();
+        let wanted: Vec<isize> = self
+            .layers(cx)
+            .into_iter()
+            .filter(|(monitor, layers)| {
+                let plate = layers.plate().unwrap_or_default();
+                self.is_busy(monitor.handle, cx) || at.is_some_and(|at| attends(at, monitor, plate))
+            })
+            .map(|(monitor, _)| monitor.handle)
+            .collect();
+        let before = self.revealed.len();
+        self.revealed.retain_mut(|(monitor, patience)| {
+            *patience = if wanted.contains(monitor) {
+                MISSES.max(*patience)
+            } else {
+                *patience - 1
+            };
+            *patience > 0
+        });
+        if self.revealed.len() != before {
+            self.update_visibility(true, cx);
+        }
+        if !self.revealed.is_empty() {
+            self.remind(WATCH, Event::Watch, cx);
+        }
+    }
+
+    /// 这块屏幕上的 dock 正在用，鼠标走开了也不能收：开着菜单，或者正按着鼠标。
+    fn is_busy(&self, monitor: isize, cx: &AsyncApp) -> bool {
+        let pressed = |(m, window): &(Monitor, WindowHandle<DockView>)| {
+            m.handle == monitor && cx.update(|cx| window.read(cx).is_ok_and(DockView::is_pressed))
+        };
+        self.shown_menu(cx) == Some(monitor) || self.open.iter().any(pressed)
     }
 
     /// 滑出屏幕的窗口真正藏起来，之后不再出帧。返回是不是都藏好了。
@@ -609,6 +706,19 @@ impl Docks {
     }
 }
 
+/// 鼠标在 `at` 算不算还在用这块屏幕上的 dock：在底板上，在底板和屏幕底边之间，或者还贴着底边。
+fn attends(at: POINT, monitor: &Monitor, plate: RECT) -> bool {
+    let RECT {
+        left,
+        right,
+        bottom,
+        ..
+    } = monitor.bounds;
+    let on_screen = (left..right).contains(&at.x) && at.y < bottom;
+    let on_plate = (plate.left..plate.right).contains(&at.x) && at.y >= plate.top;
+    on_screen && (on_plate || at.y >= bottom - edge::THICKNESS)
+}
+
 /// 图标层横贯工作区，底边就是工作区的底边，dock 在里面往上 `gap`；玻璃窗口由它推算。
 fn window_frame(monitor: &Monitor, config: &Config) -> Frame {
     let metrics = dock::metrics(config);
@@ -619,4 +729,44 @@ fn window_frame(monitor: &Monitor, config: &Config) -> Frame {
         ..monitor.work
     };
     Frame::new(icons, above(metrics.bar_height()), monitor.scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 鼠标还在不在() {
+        let monitor = Monitor {
+            handle: 1,
+            bounds: RECT {
+                left: -2560,
+                top: -240,
+                right: 0,
+                bottom: 1360,
+            },
+            work: RECT::default(),
+            scale: 1.25,
+            primary: false,
+        };
+        let plate = RECT {
+            left: -1700,
+            top: 1272,
+            right: -850,
+            bottom: 1350,
+        };
+        let at = |x, y| attends(POINT { x, y }, &monitor, plate);
+        assert!(at(-1000, 1300));
+        // 底板下面的空隙，和整条底边
+        assert!(at(-1000, 1355) && at(-2560, 1359) && at(-1, 1358));
+        assert!(!at(-1000, 1271) && !at(-800, 1300) && !at(-2000, 1357));
+        // 别的屏幕
+        assert!(!at(0, 1359) && !at(-1000, 1360));
+        // 底板还没摆过
+        assert!(!attends(
+            POINT { x: -1000, y: 900 },
+            &monitor,
+            RECT::default()
+        ));
+    }
 }

@@ -73,6 +73,10 @@ pub enum Event {
     Waited,
     /// 有的 dock 滑出了屏幕，或者等得太久，该藏窗口了
     Sunk,
+    /// dock 藏着的时候，鼠标碰到了这块屏幕（HMONITOR）的底边
+    Touched(isize),
+    /// 自动隐藏的 dock 出来了，该看看鼠标还在不在
+    Watch,
     /// 屏幕或工作区变了，需要重新摆放
     Relayout,
     /// 第几次 [`Event::Relayout`] 之后等够了，没有更新的就该摆了

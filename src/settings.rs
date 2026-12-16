@@ -26,7 +26,7 @@ use crate::{
 };
 
 const WIDTH: f32 = 480.0;
-const HEIGHT: f32 = 737.0;
+const HEIGHT: f32 = 800.0;
 
 const MODES: [(AnimationMode, &str); 3] = [
     (AnimationMode::Always, "始终播放"),
@@ -372,6 +372,22 @@ impl Render for SettingsView {
                             |c, v| c.dock.monitors = v,
                             cx,
                         ),
+                        false,
+                        cx,
+                    ))
+                    .child(row(
+                        "自动隐藏",
+                        "平时收起来，鼠标碰到屏幕底边时出来",
+                        Switch::new("auto_hide")
+                            .small()
+                            .accessibility_label("自动隐藏 dock")
+                            .checked(dock.auto_hide)
+                            .on_click(cx.listener(|this, _: &bool, _, cx| {
+                                this.edit(cx, |config| {
+                                    config.dock.auto_hide = !config.dock.auto_hide;
+                                });
+                            }))
+                            .into_any_element(),
                         false,
                         cx,
                     ))

@@ -322,6 +322,11 @@ impl LayersHandle {
         }
     }
 
+    /// 底板现在的位置，屏幕上的物理像素。
+    pub fn plate(&self) -> Option<RECT> {
+        Some(self.0.upgrade()?.plate_rect.get())
+    }
+
     /// 还看得见，但不再接鼠标：正在滑出屏幕。不能在 gpui 的 update 里调用。
     pub fn release_mouse(&self) {
         if let Some(shared) = self.0.upgrade() {

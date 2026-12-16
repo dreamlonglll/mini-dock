@@ -55,6 +55,8 @@ pub const MENU_IN: Token = Token::new(0.20, 1.0);
 pub const MENU_OUT: Token = Token::new(0.12, 1.0);
 /// dock 从屏幕底边升上来：刚启动，或者全屏程序退出了
 pub const RISE: Token = Token::new(0.36, 1.0);
+/// 自动隐藏的 dock 从屏幕底边出来：鼠标已经到了，等着用，比 [`RISE`] 快
+pub const PEEK: Token = Token::new(0.22, 1.0);
 /// dock 让出屏幕：要在全屏画面出来之前走完，不留尾巴
 pub const SINK: Token = Token::new(0.18, 1.0);
 
@@ -198,7 +200,7 @@ mod tests {
     fn 高频动作无回弹且够快() {
         for token in [
             HOVER_IN, HOVER_OUT, PRESS, EXIT, SHIFT, INDICATOR, TINT, UNROLL, SWAP, BUBBLE,
-            MENU_IN, MENU_OUT, RISE, SINK,
+            MENU_IN, MENU_OUT, RISE, PEEK, SINK,
         ] {
             let mut spring = Spring::at(0.0);
             spring.set_target(1.0);

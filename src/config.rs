@@ -66,6 +66,8 @@ pub struct Dock {
     pub backdrop: Backdrop,
     /// 运行时把原生任务栏藏起来
     pub hide_taskbar: bool,
+    /// 平时滑出屏幕，鼠标碰到屏幕底边才出来
+    pub auto_hide: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -103,6 +105,7 @@ impl Default for Dock {
             monitors: Monitors::All,
             backdrop: Backdrop::Liquid,
             hide_taskbar: true,
+            auto_hide: false,
         }
     }
 }
@@ -185,6 +188,7 @@ mod tests {
         config.dock.monitors = Monitors::Primary;
         config.dock.backdrop = Backdrop::Solid;
         config.dock.hide_taskbar = false;
+        config.dock.auto_hide = true;
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(text.contains("speed = 0.85\n"), "{text}");
         assert_eq!(Config::parse(&text).unwrap(), config);

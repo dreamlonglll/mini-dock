@@ -287,6 +287,11 @@ impl DockView {
         cx.notify();
     }
 
+    /// 正按着鼠标，可能在拖图标。
+    pub fn is_pressed(&self) -> bool {
+        self.press.is_some()
+    }
+
     /// 右键菜单是不是开着，而且是从这个 dock 上弹出来的。
     pub fn set_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.held.is_some() != open {
@@ -428,6 +433,8 @@ impl DockView {
         let (token, epsilon) = if self.away.target() > 0.5 {
             // 最后一小段只剩投影淡得看不见的边，不等它，早点把窗口藏起来
             (motion::SINK, 0.03)
+        } else if self.config.dock.auto_hide {
+            (motion::PEEK, 0.002)
         } else {
             (motion::RISE, 0.002)
         };
