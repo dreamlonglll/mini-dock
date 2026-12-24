@@ -5,20 +5,22 @@ use windows::{
         Foundation::{HWND, LPARAM, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         Graphics::Gdi::{
-            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
-            GetWindowRgnBox, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-            OffsetRgn, RGN_ERROR, RGN_OR, SetWindowRgn,
+            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DISPLAY_DEVICEW, DeleteObject,
+            EnumDisplayDevicesW, GetMonitorInfoW, GetWindowRgnBox, HRGN, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MONITORINFOEXW, MonitorFromWindow, OffsetRgn, RGN_ERROR, RGN_OR,
+            SetWindowRgn,
         },
         UI::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
-                EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetShellWindow,
-                GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
-                IsWindowVisible, WINDOW_EX_STYLE, WS_EX_TOPMOST,
+                EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, FindWindowExW, GWL_EXSTYLE,
+                GetClassNameW, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+                GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, WINDOW_EX_STYLE,
+                WS_EX_TOPMOST,
             },
         },
     },
-    core::{BOOL, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 /// 资源管理器的进程，没在运行时为 0。
@@ -101,6 +103,32 @@ fn monitor(bar: HWND) -> MONITORINFO {
 pub fn scale(bar: HWND) -> f32 {
     // SAFETY: 只读查询
     unsafe { GetDpiForWindow(bar) }.max(96) as f32 / 96.0
+}
+
+/// 在哪块屏幕上。用显示器的型号和接口来认，`DISPLAY1` 这种编号插拔之后会变。
+pub fn screen(bar: HWND) -> String {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut device = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: 两个结构的大小都已设好，cbSize 说明了是带名字的那种；失败时保持为空
+    unsafe {
+        let monitor = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, (&raw mut info).cast());
+        let name = PCWSTR(info.szDevice.as_ptr());
+        let _ = EnumDisplayDevicesW(name, 0, &mut device, EDD_GET_DEVICE_INTERFACE_NAME);
+    }
+    // 形如 \\?\DISPLAY#型号#接口#{一串固定的编号}
+    let id = String::from_utf16_lossy(&device.DeviceID);
+    let known: Vec<&str> = id.split('#').skip(1).take(2).collect();
+    let name = if known.is_empty() {
+        String::from_utf16_lossy(&info.szDevice)
+    } else {
+        known.concat()
+    };
+    name.chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
 /// 任务栏完整地露在屏幕上。自动隐藏收起来的、被别的程序藏掉的都不算。

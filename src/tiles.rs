@@ -1,11 +1,11 @@
-//! 把各个插件的格子画成一长条，贴在任务栏上面。
+//! 画插件的格子。每格一张图，贴在任务栏上面，这样才能各自挪动。
 //!
 //! 单位是逻辑像素，画的时候整体放大。每格的宽度按插件声明的最宽文字留好，数字怎么变都不晃。
 
 use windows::{
     Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat},
     UI::Composition::{
-        CompositionDrawingSurface, CompositionGraphicsDevice, Compositor, InsetClip, SpriteVisual,
+        CompositionDrawingSurface, CompositionGraphicsDevice, Compositor, SpriteVisual,
     },
     Win32::{
         Foundation::{HMODULE, POINT},
@@ -24,34 +24,27 @@ use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::plugins::{SAMPLES, Shown};
 
-/// 两头留白
-const PAD: f32 = 12.0;
-/// 格子之间
-const GAP: f32 = 16.0;
+/// 内容两边的留白。格子一个挨一个，内容之间就隔着两份
+const PAD: f32 = 8.0;
 const CHART: (f32, f32) = (30.0, 22.0);
 /// 曲线离底板边缘
 const INNER: f32 = 3.0;
 /// 曲线和文字之间
 const NEAR: f32 = 7.0;
 
-/// 一条画好的格子。
+/// 画好的一格。
 pub struct Strip {
     pub sprite: SpriteVisual,
-    clip: InsetClip,
     surface: CompositionDrawingSurface,
     pub size: (f32, f32),
 }
 
 impl Strip {
-    /// 放到 `left` 和 `right` 正中。空间不够宽时两头裁掉，同时变淡，跟着小岛一起展开和收拢。
-    pub fn place(&self, left: f32, right: f32, top: f32) -> Result<()> {
-        let (width, room) = (self.size.0, (right - left).max(0.0));
-        let hidden = ((width - room) * 0.5).max(0.0);
-        self.clip.SetLeftInset(hidden)?;
-        self.clip.SetRightInset(hidden)?;
-        self.sprite.SetOpacity((room / width).min(1.0).powi(2))?;
+    pub fn place(&self, left: f32, top: f32, opacity: f32) -> Result<()> {
+        self.sprite.SetOpacity(opacity)?;
         self.sprite.SetOffset(Vector3 {
-            X: ((left + right - width) * 0.5).round(),
+            // 不在整数像素上字会糊
+            X: left.round(),
             Y: top,
             Z: 0.0,
         })
@@ -108,17 +101,10 @@ impl Painter {
         }
     }
 
-    /// 这些格子一共要多宽（物理像素），一格都没有时为 0。
-    pub fn measure(&self, tiles: &[Shown], scale: f32) -> Result<f32> {
-        let mut width = PAD * 2.0 + GAP * tiles.len().saturating_sub(1) as f32;
-        for shown in tiles {
-            width += chart(shown) + self.text_width(shown)?;
-        }
-        Ok(if tiles.is_empty() {
-            0.0
-        } else {
-            (width * scale).ceil()
-        })
+    /// 一格要多宽（物理像素）。
+    pub fn measure(&self, shown: &Shown, scale: f32) -> Result<f32> {
+        let width = PAD * 2.0 + chart(shown) + self.text_width(shown)?;
+        Ok((width * scale).ceil())
     }
 
     fn text_width(&self, shown: &Shown) -> Result<f32> {
@@ -157,25 +143,20 @@ impl Painter {
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             DirectXAlphaMode::Premultiplied,
         )?;
-        let (sprite, clip) = (
-            compositor.CreateSpriteVisual()?,
-            compositor.CreateInsetClip()?,
-        );
+        let sprite = compositor.CreateSpriteVisual()?;
         sprite.SetSize(Vector2 {
             X: size.0,
             Y: size.1,
         })?;
         sprite.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
-        sprite.SetClip(&clip)?;
         Ok(Strip {
             sprite,
-            clip,
             surface,
             size,
         })
     }
 
-    pub fn paint(&self, strip: &Strip, tiles: &[Shown], scale: f32, dark: bool) -> Result<()> {
+    pub fn paint(&self, strip: &Strip, shown: &Shown, scale: f32, dark: bool) -> Result<()> {
         let interop: ICompositionDrawingSurfaceInterop = strip.surface.cast()?;
         // SAFETY: BeginDraw 和 EndDraw 成对；画布只在两者之间用
         unsafe {
@@ -192,20 +173,21 @@ impl Painter {
             });
             canvas.Clear(Some(&D2D1_COLOR_F::default()));
             canvas.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let middle = strip.size.1 / scale * 0.5;
-            let done = self.tiles(&canvas, tiles, middle, dark);
+            let size = (strip.size.0 / scale, strip.size.1 / scale);
+            let done = self.tile(&canvas, shown, size, dark);
             interop.EndDraw()?;
             done
         }
     }
 
-    fn tiles(
+    fn tile(
         &self,
         canvas: &ID2D1DeviceContext,
-        tiles: &[Shown],
-        middle: f32,
+        shown: &Shown,
+        (width, height): (f32, f32),
         dark: bool,
     ) -> Result<()> {
+        let (tile, middle) = (&shown.tile, height * 0.5);
         let tone = if dark { 0xFFFFFF } else { 0x000000 };
         // SAFETY: 都是本次创建的对象
         unsafe {
@@ -225,51 +207,45 @@ impl Painter {
                 );
                 Ok::<_, windows::core::Error>(())
             };
-            let mut x = PAD;
-            for shown in tiles {
-                let (tile, width) = (&shown.tile, chart(shown) + self.text_width(shown)?);
-                if tile.level.is_some() {
-                    let rgb = parse(&shown.color);
-                    let (back, line) = (brush(rgb, 0.16)?, brush(rgb, 1.0)?);
-                    let (left, top) = (x, middle - CHART.1 * 0.5);
-                    let plate = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left,
-                            top,
-                            right: left + CHART.0,
-                            bottom: top + CHART.1,
-                        },
-                        radiusX: 5.0,
-                        radiusY: 5.0,
-                    };
-                    canvas.FillRoundedRectangle(&plate, &back);
-                    if let Some((area, curve)) = curve(canvas, &shown.history, left, top)? {
-                        canvas.FillGeometry(&area, &brush(rgb, 0.3)?, None);
-                        canvas.DrawGeometry(&curve, &line, 1.3, None);
-                    }
+            if tile.level.is_some() {
+                let rgb = parse(&shown.color);
+                let (back, line) = (brush(rgb, 0.16)?, brush(rgb, 1.0)?);
+                let (left, top) = (PAD, middle - CHART.1 * 0.5);
+                let plate = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left,
+                        top,
+                        right: left + CHART.0,
+                        bottom: top + CHART.1,
+                    },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                canvas.FillRoundedRectangle(&plate, &back);
+                if let Some((area, curve)) = curve(canvas, &shown.history, left, top)? {
+                    canvas.FillGeometry(&area, &brush(rgb, 0.3)?, None);
+                    canvas.DrawGeometry(&curve, &line, 1.3, None);
                 }
-                let at = x + chart(shown);
-                // 字太长也不能写到隔壁去
-                let own = D2D_RECT_F {
-                    left: at,
-                    top: 0.0,
-                    right: x + width + GAP * 0.5,
-                    bottom: middle * 2.0,
-                };
-                canvas.PushAxisAlignedClip(&own, D2D1_ANTIALIAS_MODE_ALIASED);
-                let done = if tile.pair {
-                    write(&tile.top, &self.pair, at, -3.5, &strong)
-                        .and_then(|()| write(&tile.bottom, &self.pair, at, 11.0, &strong))
-                } else {
-                    write(&tile.top, &self.caption, at, -4.0, &soft)
-                        .and_then(|()| write(&tile.bottom, &self.value, at, 11.0, &strong))
-                };
-                canvas.PopAxisAlignedClip();
-                done?;
-                x += width + GAP;
             }
+            let at = PAD + chart(shown);
+            // 画布可能比这一格大，字太长也不能写到外面去
+            let own = D2D_RECT_F {
+                left: at,
+                top: 0.0,
+                right: width,
+                bottom: height,
+            };
+            canvas.PushAxisAlignedClip(&own, D2D1_ANTIALIAS_MODE_ALIASED);
+            let done = if tile.pair {
+                write(&tile.top, &self.pair, at, -3.5, &strong)
+                    .and_then(|()| write(&tile.bottom, &self.pair, at, 11.0, &strong))
+            } else {
+                write(&tile.top, &self.caption, at, -4.0, &soft)
+                    .and_then(|()| write(&tile.bottom, &self.value, at, 11.0, &strong))
+            };
+            canvas.PopAxisAlignedClip();
+            done
         }
-        Ok(())
     }
 }
 

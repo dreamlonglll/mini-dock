@@ -7,11 +7,13 @@
 #![windows_subsystem = "windows"]
 
 mod bars;
+mod grip;
 mod layout;
 mod menu;
 mod motion;
 mod plugins;
 mod scan;
+mod shelf;
 mod skin;
 mod tiles;
 
@@ -57,6 +59,7 @@ use windows::{
     core::{Result, w},
 };
 
+use grip::Mouse;
 use menu::{Choice, TrayIcon};
 use plugins::Plugins;
 use scan::Scanner;
@@ -74,7 +77,7 @@ const FAREWELL: Duration = Duration::from_millis(600);
 
 /// 窗口过程和系统回调只往这里放，由主循环来做：处理的途中可能又收到消息，直接做会重入。
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Event {
+pub enum Event {
     Scanned,
     Fed,
     /// 配置文件被设置窗口改了
@@ -87,6 +90,8 @@ enum Event {
     Themed,
     /// 资源管理器重启了
     Reborn,
+    /// 在插件的格子上按下、拖动或松手。前面是接鼠标的窗口
+    Mouse(isize, Mouse),
     Menu,
     Quit,
 }
@@ -95,9 +100,14 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
 }
 
-fn push(event: Event) {
+pub fn push(event: Event) {
     EVENTS.with_borrow_mut(|events| {
-        if !events.contains(&event) {
+        let moved = |event: &Event| matches!(event, Event::Mouse(_, Mouse::Move(_)));
+        // 鼠标的先后不能乱，只有连着的移动可以留最后一次；其他的有一次就够
+        if moved(&event) && events.last().is_some_and(moved) {
+            events.pop();
+        }
+        if matches!(event, Event::Mouse(..)) || !events.contains(&event) {
             events.push(event);
         }
     });
@@ -290,12 +300,21 @@ impl App {
                 self.tray.show();
                 self.scanner.nudge();
             }
+            Event::Mouse(window, action) => {
+                let skin = self.skins.iter_mut().find(|skin| skin.owns(window));
+                match skin.map(|skin| skin.mouse(action)) {
+                    Some(Ok(Some((screen, places)))) => {
+                        self.look.config.screens.insert(screen, places);
+                        self.save();
+                    }
+                    Some(Err(error)) => log(format_args!("拖动插件失败：{error}")),
+                    _ => {}
+                }
+            }
             Event::Menu => match menu::ask(self.window, &self.look.config) {
                 Ok(Some(Choice::Config(config))) => {
-                    if let Err(error) = config.save() {
-                        log(format_args!("存不了设置：{error}"));
-                    }
                     self.restyle(config);
+                    self.save();
                 }
                 Ok(Some(Choice::Settings)) => open_settings(),
                 Ok(Some(Choice::Startup)) => {
@@ -310,6 +329,12 @@ impl App {
             Event::Quit => return false,
         }
         true
+    }
+
+    fn save(&self) {
+        if let Err(error) = self.look.config.save() {
+            log(format_args!("存不了设置：{error}"));
+        }
     }
 
     /// 让各条任务栏的皮肤跟上最新读到的位置。
@@ -346,7 +371,7 @@ impl App {
 
     /// 重画插件的内容。
     fn fill(&mut self) {
-        let (tiles, scans) = (self.plugins.tiles(), self.scanner.latest());
+        let tiles = self.plugins.tiles();
         // 显卡驱动重置之后第一次会失败，重建一套再来
         for _ in 0..2 {
             if self.painter.is_none() && !tiles.is_empty() {
@@ -356,10 +381,8 @@ impl App {
                 }
             }
             let painter = self.painter.as_ref();
-            let done = self.skins.iter_mut().try_for_each(|skin| {
-                let scan = scans.iter().find(|scan| scan.bar == skin.bar.0 as isize);
-                skin.fill(painter, &tiles, scan)
-            });
+            let mut skins = self.skins.iter_mut();
+            let done = skins.try_for_each(|skin| skin.fill(painter, &tiles));
             let Err(error) = done else {
                 return;
             };
@@ -377,10 +400,8 @@ impl App {
 
     fn restyle(&mut self, config: Config) {
         self.look = look(config);
-        let scans = self.scanner.latest();
         for skin in &mut self.skins {
-            let scan = scans.iter().find(|scan| scan.bar == skin.bar.0 as isize);
-            report("换样式", skin.restyle(self.look.clone(), scan));
+            report("换样式", skin.restyle(self.look.clone()));
         }
         self.fill();
         self.check();

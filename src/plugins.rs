@@ -42,8 +42,9 @@ const TRIES: u32 = 5;
 const STEADY: Duration = Duration::from_secs(10);
 
 /// 要画的一格。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
+    pub id: String,
     pub tile: Tile,
     /// 从旧到新
     pub history: Vec<f32>,
@@ -110,6 +111,7 @@ impl Plugins {
         let show = |running: &Running| {
             let data = running.shared.data.lock().unwrap();
             Some(Shown {
+                id: running.found.manifest.id.clone(),
                 tile: data.tile.clone()?,
                 history: data.history.iter().copied().collect(),
                 widest: running.found.manifest.widest.clone(),

@@ -67,7 +67,7 @@ impl Settings {
 
     fn plugins(&mut self, ui: &mut Ui<'_>, config: &mut Config) {
         ui.heading("插件");
-        ui.text("显示在托盘旁边，放不下时会自动换到别的空位。")
+        ui.text("按住就能拖到任务栏的任何空位，每块屏幕分开记。拖回托盘旁边会重新排进去。")
             .muted()
             .text_sm();
         for plugin in self.plugins.clone() {
@@ -104,6 +104,10 @@ impl Settings {
             }
             if ui.button("重新查找").outline().clicked() {
                 *self = Self::new();
+            }
+            let back = ui.button("全部放回托盘旁边").outline();
+            if back.disabled(config.screens.is_empty()).clicked() {
+                config.screens.clear();
             }
         });
     }
@@ -306,14 +310,20 @@ mod tests {
         assert_eq!((config.shadow, config.rim), (false, true));
 
         // 托盘菜单同时改了别的，不能被盖掉
-        let tray = Config {
+        let mut tray = Config {
             split: false,
             ..config
         };
+        let places = tray.screens.entry("DISPLAY1".into()).or_default();
+        places.at.insert("cpu".into(), 500);
         tray.save().unwrap();
         harness.click(Role::Switch, "投影");
         let config = Config::load();
         assert_eq!((config.split, config.shadow), (false, true));
+        assert_eq!(config.screens, tray.screens);
+
+        harness.click(Role::Button, "全部放回托盘旁边");
+        assert!(Config::load().screens.is_empty());
 
         shoot();
         let _ = std::fs::remove_dir_all(dir);

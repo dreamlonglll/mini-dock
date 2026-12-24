@@ -9,8 +9,8 @@ use windows::{
     UI::{
         Color,
         Composition::{
-            CompositionBrush, CompositionRoundedRectangleGeometry, CompositionSpriteShape,
-            Compositor, Desktop::DesktopWindowTarget, ShapeVisual,
+            CompositionBrush, CompositionRoundedRectangleGeometry, CompositionShapeCollection,
+            CompositionSpriteShape, Compositor, Desktop::DesktopWindowTarget, ShapeVisual,
         },
     },
     Win32::{
@@ -25,15 +25,17 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-use mini_dock_core::config::{Config, Corner};
+use mini_dock_core::config::{Config, Corner, Places};
 
 use crate::{
     bars,
-    layout::{self, INSET, Island, Kind},
+    grip::{Grip, Mouse},
+    layout::{self, EDGE, INSET, Island, Kind},
     motion::Spring,
     plugins::Shown,
     scan::Scan,
-    tiles::{Painter, Strip},
+    shelf::{Shelf, View},
+    tiles::Painter,
 };
 
 const CLASS: PCWSTR = w!("MiniDockPane");
@@ -53,23 +55,33 @@ pub struct Look {
 
 pub struct Skin {
     pub bar: HWND,
+    /// 在哪块屏幕上，插件的位置按它分开记
+    screen: String,
     rect: RECT,
-    scale: f32,
+    view: View,
     look: Look,
     compositor: Compositor,
     over: Pane,
     under: Pane,
+    grip: Grip,
     pieces: Vec<Piece>,
-    /// 插件的内容，一次都没有过时为空
-    strip: Option<Strip>,
-    /// 插件的内容要多宽，没有时为 0
-    need: f32,
-    /// 整条模式下插件的内容写在哪里
-    slot: Option<(f32, f32)>,
+    shelf: Shelf,
+    card: Option<Card>,
+    /// 鼠标拖到了新地方，下一帧要重新排
+    stale: bool,
     /// 我们裁成的外框，和现在的对不上就是被系统改回去了
     clipped: Option<RECT>,
     /// 正在张开回到整条，走完就恢复原样
     leaving: bool,
+}
+
+/// 拿在手里的那一格底下垫的牌子。会经过图标上面，所以不能靠任务栏自己的底。
+struct Card {
+    id: String,
+    visual: ShapeVisual,
+    shapes: Shapes,
+    /// 0 到 100
+    fade: Spring,
 }
 
 /// 一段小岛。
@@ -91,22 +103,25 @@ struct Shapes {
 
 impl Skin {
     pub fn new(scan: &Scan, look: Look, compositor: &Compositor) -> Result<Self> {
+        let bar = HWND(scan.bar as _);
         let mut skin = Self {
-            bar: HWND(scan.bar as _),
-            rect: scan.rect,
-            scale: scan.scale,
+            bar,
+            screen: String::new(),
+            // 留空，下面跟上的时候会当成刚变了大小
+            rect: RECT::default(),
+            view: view(scan, &look),
             look,
             compositor: compositor.clone(),
             over: Pane::new(compositor)?,
             under: Pane::new(compositor)?,
+            grip: Grip::new()?,
             pieces: Vec::new(),
-            strip: None,
-            need: 0.0,
-            slot: None,
+            shelf: Shelf::default(),
+            card: None,
+            stale: false,
             clipped: None,
             leaving: false,
         };
-        skin.place()?;
         skin.follow(scan)?;
         Ok(skin)
     }
@@ -116,89 +131,122 @@ impl Skin {
         if self.leaving {
             return Ok(false);
         }
-        let resized = (self.rect, self.scale) != (scan.rect, scan.scale);
+        let resized = (self.rect, self.view.scale) != (scan.rect, scan.scale);
+        self.view = view(scan, &self.look);
         if resized {
-            (self.rect, self.scale) = (scan.rect, scan.scale);
+            self.rect = scan.rect;
+            self.screen = bars::screen(self.bar);
+            self.shelf.places = self.places();
             self.pieces.clear();
+            self.forget();
             self.place()?;
         }
-        let (split, width) = (self.look.config.split, self.width());
-        let plan = layout::plan(&scan.buttons, width, self.scale, split, self.need);
-        self.slot = plan.slot.filter(|_| !split);
-        if plan.islands.is_empty() {
-            // 读不到按钮：宁可不好看，也不能把任务栏裁没了
-            self.pieces.clear();
-            self.reset()?;
-        } else {
-            self.arrange(&plan.islands)?;
-        }
+        self.lay()?;
+        self.draw()?;
         Ok(resized)
     }
 
-    /// 重画插件的内容，宽度变了就重新排。没有插件时 `tiles` 为空。
-    pub fn fill(
-        &mut self,
-        painter: Option<&Painter>,
-        tiles: &[Shown],
-        scan: Option<&Scan>,
-    ) -> Result<()> {
+    /// 重画插件的内容。没有插件时 `all` 为空。
+    pub fn fill(&mut self, painter: Option<&Painter>, all: &[Shown]) -> Result<()> {
         if self.leaving {
             return Ok(());
         }
-        let mut need = 0.0;
-        if let Some(painter) = painter {
-            need = painter.measure(tiles, self.scale)?;
-            let size = (need, self.height());
-            let fits = |strip: &Strip| strip.size == size;
-            if need > 0.0 && !self.strip.as_ref().is_some_and(fits) {
-                self.forget();
-                let strip = painter.strip(&self.compositor, size)?;
-                self.over.shape.Children()?.InsertAtTop(&strip.sprite)?;
-                self.strip = Some(strip);
-                self.write()?;
-            }
-            if let Some(strip) = self.strip.as_ref().filter(|_| need > 0.0) {
-                painter.paint(strip, tiles, self.scale, self.look.dark)?;
-            }
-        }
-        if need != self.need {
-            self.need = need;
-            scan.map_or(Ok(false), |scan| self.follow(scan))?;
+        let children = self.over.shape.Children()?;
+        let (shelf, compositor) = (&mut self.shelf, &self.compositor);
+        if shelf.fill(painter, all, &self.view, compositor, &children)? {
+            self.lay()?;
+            self.draw()?;
         }
         Ok(())
     }
 
     /// 扔掉画好的插件内容。显卡重置之后，旧的不能再用了。
     pub fn forget(&mut self) {
-        if let Some(strip) = self.strip.take()
-            && let Ok(children) = self.over.shape.Children()
-        {
-            let _ = children.Remove(&strip.sprite);
+        if let Ok(children) = self.over.shape.Children() {
+            self.shelf.forget(&children);
+            if let Some(card) = self.card.take() {
+                let _ = children.Remove(&card.visual);
+            }
         }
     }
 
-    pub fn restyle(&mut self, look: Look, scan: Option<&Scan>) -> Result<()> {
+    pub fn restyle(&mut self, look: Look) -> Result<()> {
         self.look = look;
+        (self.view.split, self.view.dark) = (self.look.config.split, self.look.dark);
+        self.shelf.places = self.places();
         for piece in &mut self.pieces {
-            piece.shapes = Shapes::new(&self.compositor, &self.look, self.scale)?;
+            piece.shapes = Shapes::new(&self.compositor, &self.look, self.view.scale)?;
         }
         self.hang()?;
-        scan.map_or(Ok(false), |scan| self.follow(scan))?;
+        self.lay()?;
         self.draw()
     }
 
-    fn width(&self) -> i32 {
-        self.rect.right - self.rect.left
+    fn places(&self) -> Places {
+        let screens = &self.look.config.screens;
+        screens.get(&self.screen).cloned().unwrap_or_default()
     }
 
-    fn height(&self) -> f32 {
-        (self.rect.bottom - self.rect.top) as f32
+    /// 接鼠标的窗口是不是这一条的。
+    pub fn owns(&self, window: isize) -> bool {
+        self.grip.window.0 as isize == window
+    }
+
+    /// 在插件的格子上按下、拖动或松手。放到了新地方就返回要存的内容：哪块屏幕，以及各个插件的位置。
+    pub fn mouse(&mut self, action: Mouse) -> Result<Option<(String, Places)>> {
+        let mut moved = None;
+        match action {
+            _ if self.leaving => {}
+            Mouse::Down(x) => _ = self.shelf.press(x as f32),
+            Mouse::Move(x) => self.stale |= self.shelf.pull(x as f32, &self.view),
+            Mouse::Up(x) => {
+                // 最后一段移动可能还没排过
+                if self.shelf.pull(x as f32, &self.view) {
+                    self.lay()?;
+                }
+                if self.shelf.release(&self.view) {
+                    let places = self.shelf.places.clone();
+                    let screens = &mut self.look.config.screens;
+                    screens.insert(self.screen.clone(), places.clone());
+                    moved = Some((self.screen.clone(), places));
+                }
+                self.stale = true;
+            }
+            Mouse::Lost => self.stale |= self.shelf.let_go(),
+        }
+        Ok(moved)
+    }
+
+    /// 重新算各段小岛和各个插件的位置，由弹簧带过去。
+    fn lay(&mut self) -> Result<()> {
+        let wanted = self.shelf.lay(&self.view);
+        let (top, bottom) = self.inset();
+        let spot = |(left, right)| RECT {
+            left,
+            top: top as i32,
+            right,
+            bottom: bottom as i32,
+        };
+        self.grip
+            .cover(self.shelf.spots().into_iter().map(spot).collect());
+        if wanted.is_empty() {
+            // 读不到按钮：宁可不好看，也不能把任务栏裁没了
+            self.pieces.clear();
+            return self.reset();
+        }
+        self.arrange(&wanted)
+    }
+
+    /// 小岛的上边和下边。
+    fn inset(&self) -> (f32, f32) {
+        let inset = INSET * self.view.scale;
+        (inset.round(), (self.view.height - inset).round())
     }
 
     fn arrange(&mut self, wanted: &[Island]) -> Result<()> {
         // 从整条开始收拢；整条和分段互换时，新的从旧的占着的地方长出来
         let starts = if self.pieces.is_empty() {
-            Some(layout::slices(wanted, self.width()))
+            Some(layout::slices(wanted, self.view.width))
         } else if self
             .pieces
             .iter()
@@ -215,7 +263,7 @@ impl Skin {
                 .map(|p| p.right.value)
                 .fold(0.0, f32::max);
             self.pieces.clear();
-            let mut slices = layout::slices(wanted, self.width());
+            let mut slices = layout::slices(wanted, self.view.width);
             for (l, r) in &mut slices {
                 (*l, *r) = (l.max(left), r.min(right));
             }
@@ -223,21 +271,22 @@ impl Skin {
         } else {
             None
         };
-        for piece in &mut self.pieces {
-            match wanted.iter().find(|island| island.kind == piece.kind) {
-                Some(island) => {
-                    (piece.left.target, piece.right.target) = (island.left, island.right);
-                    piece.gone = false;
-                }
-                None => {
-                    let middle = (piece.left.target + piece.right.target) * 0.5;
-                    (piece.left.target, piece.right.target) = (middle, middle);
-                    piece.gone = true;
-                }
-            }
+        let target = |p: &Piece| Island {
+            kind: p.kind,
+            left: p.left.target,
+            right: p.right.target,
+        };
+        let now: Vec<Island> = self.pieces.iter().map(target).collect();
+        let pairs = layout::pair(&now, wanted);
+        for (piece, pair) in self.pieces.iter_mut().zip(&pairs) {
+            let middle = (piece.left.target + piece.right.target) * 0.5;
+            let to = pair.map_or((middle, middle), |i| (wanted[i].left, wanted[i].right));
+            (piece.left.target, piece.right.target) = to;
+            piece.gone = pair.is_none();
         }
+        let mut added = false;
         for (index, island) in wanted.iter().enumerate() {
-            if self.pieces.iter().any(|piece| piece.kind == island.kind) {
+            if pairs.contains(&Some(index)) {
                 continue;
             }
             let middle = (island.left + island.right) * 0.5;
@@ -247,18 +296,19 @@ impl Skin {
                 left: Spring::at(left),
                 right: Spring::at(right),
                 gone: false,
-                shapes: Shapes::new(&self.compositor, &self.look, self.scale)?,
+                shapes: Shapes::new(&self.compositor, &self.look, self.view.scale)?,
             };
             (piece.left.target, piece.right.target) = (island.left, island.right);
             self.pieces.push(piece);
+            added = true;
         }
-        self.hang()?;
-        self.draw()
+        if added { self.hang() } else { Ok(()) }
     }
 
     /// 退出前张开回到整条。
     pub fn leave(&mut self) {
         self.leaving = true;
+        self.shelf.leave();
         self.pieces.retain(|piece| !piece.gone);
         self.pieces
             .sort_by(|a, b| a.left.value.total_cmp(&b.left.value));
@@ -268,13 +318,21 @@ impl Skin {
             right: p.right.value,
         };
         let islands: Vec<Island> = self.pieces.iter().map(now).collect();
-        let slices = layout::slices(&islands, self.width());
+        let slices = layout::slices(&islands, self.view.width);
         for (piece, (left, right)) in self.pieces.iter_mut().zip(slices) {
             (piece.left.target, piece.right.target) = (left, right);
         }
     }
 
     pub fn is_moving(&self) -> bool {
+        self.stale || self.is_sliding() || self.shelf.is_moving() || {
+            let card = self.card.as_ref();
+            card.is_some_and(|card| card.fade.value != card.fade.target)
+        }
+    }
+
+    /// 小岛还在动。
+    fn is_sliding(&self) -> bool {
         let still = |s: &Spring| s.value == s.target;
         self.pieces
             .iter()
@@ -286,6 +344,9 @@ impl Skin {
         if !self.is_moving() {
             return Ok(());
         }
+        if std::mem::take(&mut self.stale) && !self.leaving {
+            self.lay()?;
+        }
         let count = self.pieces.len();
         self.pieces.retain_mut(|piece| {
             let moving = piece.left.step(dt) | piece.right.step(dt);
@@ -294,7 +355,56 @@ impl Skin {
         if self.pieces.len() != count {
             self.hang()?;
         }
+        self.shelf.step(dt, &self.over.shape.Children()?);
+        self.carry(dt)?;
         self.draw()
+    }
+
+    /// 拿起来时垫上牌子，放下后淡掉。
+    fn carry(&mut self, dt: f32) -> Result<()> {
+        let children = self.over.shape.Children()?;
+        let held = self.shelf.held();
+        if let Some(id) = held
+            && self.card.as_ref().is_none_or(|card| card.id != id)
+        {
+            if let Some(old) = self.card.take() {
+                children.Remove(&old.visual)?;
+            }
+            let tone = if self.look.dark { 44 } else { 250 };
+            let plate = Color {
+                A: 240,
+                R: tone,
+                G: tone,
+                B: tone,
+            };
+            let look = Look {
+                base: vec![plate, plate],
+                ..self.look.clone()
+            };
+            let card = Card {
+                id: id.to_owned(),
+                visual: self.compositor.CreateShapeVisual()?,
+                shapes: Shapes::new(&self.compositor, &look, self.view.scale)?,
+                fade: Spring::at(0.0),
+            };
+            card.visual.SetSize(self.over.shape.Size()?)?;
+            card.shapes
+                .hang(&card.visual.Shapes()?, &card.visual.Shapes()?)?;
+            children.InsertAtTop(&card.visual)?;
+            if let Some((strip, ..)) = self.shelf.range(id) {
+                children.Remove(&strip.sprite)?;
+                children.InsertAtTop(&strip.sprite)?;
+            }
+            self.card = Some(card);
+        }
+        if let Some(card) = &mut self.card {
+            card.fade.target = if held.is_some() { 100.0 } else { 0.0 };
+            if !card.fade.step(dt) && held.is_none() {
+                children.Remove(&card.visual)?;
+                self.card = None;
+            }
+        }
+        Ok(())
     }
 
     /// 系统有时会把裁剪改回去，屏幕上的前后次序也会变。有动静时核对一遍。
@@ -302,6 +412,7 @@ impl Skin {
         let shown = bars::is_shown(self.bar) && !self.pieces.is_empty();
         self.over.set_visible(shown);
         self.under.set_visible(shown && !self.look.base.is_empty());
+        show(self.grip.window, shown);
         if shown {
             self.stack();
         }
@@ -312,7 +423,8 @@ impl Skin {
         Ok(())
     }
 
-    /// 上下两层紧贴着任务栏。全屏程序盖住任务栏时，它们也就跟着在下面。
+    /// 几层窗口紧贴着任务栏，从下往上是底色、任务栏、装饰、接鼠标的。
+    /// 全屏程序盖住任务栏时，它们也就跟着在下面。
     fn stack(&self) {
         const KEEP: SET_WINDOW_POS_FLAGS =
             SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
@@ -322,27 +434,31 @@ impl Skin {
             if below != self.under.window {
                 let _ = SetWindowPos(self.under.window, Some(self.bar), 0, 0, 0, 0, KEEP);
             }
-            let above = GetWindow(self.bar, GW_HWNDPREV).unwrap_or_default();
-            if above != self.over.window {
-                let after = if above.is_invalid() {
-                    HWND_TOPMOST
-                } else {
-                    above
-                };
-                let _ = SetWindowPos(self.over.window, Some(after), 0, 0, 0, 0, KEEP);
+            let layers = [self.bar, self.over.window, self.grip.window];
+            for pair in layers.windows(2) {
+                let above = GetWindow(pair[0], GW_HWNDPREV).unwrap_or_default();
+                if above != pair[1] {
+                    let after = if above.is_invalid() {
+                        HWND_TOPMOST
+                    } else {
+                        above
+                    };
+                    let _ = SetWindowPos(pair[1], Some(after), 0, 0, 0, 0, KEEP);
+                }
             }
         }
     }
 
-    /// 两层窗口跟着任务栏摆好。
+    /// 几层窗口跟着任务栏摆好。
     fn place(&mut self) -> Result<()> {
-        let room = (ROOM * self.scale).round() as i32;
+        let room = (ROOM * self.view.scale).round() as i32;
         let over = RECT {
             top: self.rect.top - room,
             ..self.rect
         };
         self.over.place(over)?;
         self.under.place(self.rect)?;
+        move_to(self.grip.window, self.rect)?;
         self.stack();
         Ok(())
     }
@@ -352,95 +468,65 @@ impl Skin {
         let (over, under) = (self.over.shape.Shapes()?, self.under.shape.Shapes()?);
         over.Clear()?;
         under.Clear()?;
-        for Piece { shapes, .. } in &self.pieces {
-            if let Some(base) = &shapes.base {
-                under.Append(&base.shape)?;
-            }
-            for ring in shapes.rings.iter().rev() {
-                over.Append(&ring.shape)?;
-            }
-            for line in shapes.hairline.iter().chain(&shapes.rim) {
-                over.Append(&line.shape)?;
-            }
+        for piece in &self.pieces {
+            piece.shapes.hang(&under, &over)?;
         }
         Ok(())
     }
 
     /// 按现在的位置裁剪，装饰跟上。
     fn draw(&mut self) -> Result<()> {
-        let (s, height) = (self.scale, self.height());
-        let (top, bottom) = ((INSET * s).round(), (height - INSET * s).round());
+        let scale = self.view.scale;
+        let (top, bottom) = self.inset();
         let radius = match self.look.config.corner {
-            Corner::Small => 7.0 * s,
-            Corner::Medium => 13.0 * s,
+            Corner::Small => 7.0 * scale,
+            Corner::Medium => 13.0 * scale,
             Corner::Full => (bottom - top) * 0.5,
         };
-        let room = (ROOM * s).round();
+        let room = (ROOM * scale).round();
+        let area = |left: f32, right: f32| Area {
+            // 裁剪只能是整数，装饰跟它用同一组数，才不会错开半个像素
+            left: left.round(),
+            right: right.round(),
+            top,
+            bottom,
+            radius,
+            scale,
+        };
         let mut shapes = Vec::with_capacity(self.pieces.len());
         for piece in &self.pieces {
-            // 裁剪只能是整数，装饰跟它用同一组数，才不会错开半个像素
-            let (left, right) = (piece.left.value.round(), piece.right.value.round());
-            let place = |shape: &Rounded, grow: f32, down: f32| {
-                let reach = radius.min((right - left) * 0.5).max(0.0);
-                shape.place(
-                    Vector2 {
-                        X: left - grow,
-                        Y: top - grow + down,
-                    },
-                    Vector2 {
-                        X: (right - left + grow * 2.0).max(0.0),
-                        Y: bottom - top + grow * 2.0,
-                    },
-                    (reach + grow).max(0.0),
-                )
-            };
-            if let Some(base) = &piece.shapes.base {
-                // 比小岛小一圈，从锯齿的缝里看不出来
-                place(base, -s, 0.0)?;
-            }
-            if let Some(rim) = &piece.shapes.rim {
-                place(rim, -0.5 * s, room)?;
-            }
-            if let Some(hairline) = &piece.shapes.hairline {
-                place(hairline, 0.5, room)?;
-            }
-            for (index, ring) in piece.shapes.rings.iter().enumerate() {
-                // 越往外越往下偏，但上沿始终在小岛外面，不会压到它身上
-                let grow = (index as f32 + 1.0) * s;
-                place(ring, grow, room + grow * 0.35)?;
-            }
-            if right > left {
+            let area = area(piece.left.value, piece.right.value);
+            piece.shapes.place(&area, 0.0, room)?;
+            if area.right > area.left {
                 shapes.push(RECT {
-                    left: left as i32,
+                    left: area.left as i32,
                     top: top as i32,
-                    right: right as i32,
+                    right: area.right as i32,
                     bottom: bottom as i32,
                 });
             }
         }
-        if self.leaving && !self.is_moving() {
+        self.shelf.draw(room)?;
+        if let Some(card) = &self.card
+            && let Some((_, left, right)) = self.shelf.range(&card.id)
+        {
+            let edge = EDGE * scale;
+            card.shapes
+                .place(&area(left - edge, right + edge), room, room)?;
+            card.visual
+                .SetOpacity((card.fade.value / 100.0).clamp(0.0, 1.0))?;
+        }
+        if self.leaving && !self.is_sliding() {
             return self.reset();
         }
         self.clipped = bars::clip(self.bar, self.rect, &shapes, radius.round() as i32);
-        self.write()
-    }
-
-    /// 插件的内容跟上它那一段小岛。
-    fn write(&self) -> Result<()> {
-        let Some(strip) = &self.strip else {
-            return Ok(());
-        };
-        let island = self.pieces.iter().find(|p| p.kind == Kind::Plugins);
-        let island = island.map(|p| (p.left.value, p.right.value));
-        let place = island.or(self.slot).filter(|_| !self.leaving);
-        strip.sprite.SetIsVisible(place.is_some())?;
-        let (left, right) = place.unwrap_or_default();
-        strip.place(left, right, (ROOM * self.scale).round())
+        Ok(())
     }
 
     fn reset(&mut self) -> Result<()> {
         self.over.set_visible(false);
         self.under.set_visible(false);
+        show(self.grip.window, false);
         if self.clipped.take().is_some() {
             bars::restore(self.bar);
         }
@@ -454,7 +540,79 @@ impl Drop for Skin {
     }
 }
 
+fn view(scan: &Scan, look: &Look) -> View {
+    View {
+        buttons: scan.buttons.clone(),
+        width: scan.rect.right - scan.rect.left,
+        height: (scan.rect.bottom - scan.rect.top) as f32,
+        scale: scan.scale,
+        split: look.config.split,
+        dark: look.dark,
+    }
+}
+
+/// 一段小岛占的地方。
+struct Area {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    radius: f32,
+    scale: f32,
+}
+
 impl Shapes {
+    /// 底色挂到 `under`，其余挂到 `over`。
+    fn hang(
+        &self,
+        under: &CompositionShapeCollection,
+        over: &CompositionShapeCollection,
+    ) -> Result<()> {
+        if let Some(base) = &self.base {
+            under.Append(&base.shape)?;
+        }
+        for ring in self.rings.iter().rev() {
+            over.Append(&ring.shape)?;
+        }
+        for line in self.hairline.iter().chain(&self.rim) {
+            over.Append(&line.shape)?;
+        }
+        Ok(())
+    }
+
+    /// `under` 和 `over` 是两层窗口各自的上边比任务栏高出多少。
+    fn place(&self, area: &Area, under: f32, over: f32) -> Result<()> {
+        let (s, width) = (area.scale, area.right - area.left);
+        let reach = area.radius.min(width * 0.5).max(0.0);
+        let place = |shape: &Rounded, grow: f32, down: f32| {
+            let corner = Vector2 {
+                X: area.left - grow,
+                Y: area.top - grow + down,
+            };
+            let size = Vector2 {
+                X: (width + grow * 2.0).max(0.0),
+                Y: area.bottom - area.top + grow * 2.0,
+            };
+            shape.place(corner, size, (reach + grow).max(0.0))
+        };
+        if let Some(base) = &self.base {
+            // 比小岛小一圈，从锯齿的缝里看不出来
+            place(base, -s, under)?;
+        }
+        if let Some(rim) = &self.rim {
+            place(rim, -0.5 * s, over)?;
+        }
+        if let Some(hairline) = &self.hairline {
+            place(hairline, 0.5, over)?;
+        }
+        for (index, ring) in self.rings.iter().enumerate() {
+            // 越往外越往下偏，但上沿始终在小岛外面，不会压到它身上
+            let grow = (index as f32 + 1.0) * s;
+            place(ring, grow, over + grow * 0.35)?;
+        }
+        Ok(())
+    }
+
     fn new(compositor: &Compositor, look: &Look, scale: f32) -> Result<Self> {
         let Look { config, dark, base } = look;
         let stroke = |brush: &CompositionBrush, thickness: f32| {
@@ -634,18 +792,27 @@ impl Pane {
             X: width as f32,
             Y: height as f32,
         })?;
-        let keep = SWP_NOZORDER | SWP_NOACTIVATE;
-        // SAFETY: 自己的窗口
-        unsafe { SetWindowPos(self.window, None, rect.left, rect.top, width, height, keep) }
+        move_to(self.window, rect)
     }
 
     fn set_visible(&self, visible: bool) {
-        // SAFETY: 自己的窗口
-        unsafe {
-            if IsWindowVisible(self.window).as_bool() != visible {
-                let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-                let _ = ShowWindow(self.window, command);
-            }
+        show(self.window, visible);
+    }
+}
+
+fn move_to(window: HWND, rect: RECT) -> Result<()> {
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let keep = SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: 自己的窗口
+    unsafe { SetWindowPos(window, None, rect.left, rect.top, width, height, keep) }
+}
+
+fn show(window: HWND, visible: bool) {
+    // SAFETY: 自己的窗口
+    unsafe {
+        if IsWindowVisible(window).as_bool() != visible {
+            let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            let _ = ShowWindow(window, command);
         }
     }
 }
