@@ -7,7 +7,7 @@
 //! - 用 `--options` 启动时，只输出自己有哪些选项（[`OptionSpec`] 的数组）然后退出；
 //! - 标准输入关闭表示主程序走了，插件应当退出。
 //!
-//! 用什么语言写都行。用 Rust 的话，实现 [`Plugin`] 再调用 [`run`] 就好。
+//! 给写插件的人看的说明在 `docs/plugins.md`，不用 Rust 的例子在 `examples/disk`。用什么语言写都行。用 Rust 的话，实现 [`Plugin`] 再调用 [`run`] 就好。
 
 #[cfg(feature = "pdh")]
 pub mod pdh;

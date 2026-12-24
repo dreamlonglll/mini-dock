@@ -1,0 +1,9 @@
+{
+  "id": "disk",
+  "name": "磁盘",
+  "description": "磁盘用了多少",
+  "command": "run.cmd",
+  "color": "#EF4444",
+  "widest": "100%",
+  "order": 50
+}

@@ -15,9 +15,8 @@ $built = 'target\release'
 if (Test-Path dist\mini-dock.exe) {
     & dist\mini-dock.exe --quit | Out-Null
     # 窗口没了之后，守护进程和插件还要一小会儿才结束，那之前文件都占着
-    $names = 'mini-dock', 'mini-dock-cpu', 'mini-dock-gpu', 'mini-dock-memory', 'mini-dock-network'
-    Get-Process $names -ErrorAction SilentlyContinue |
-        Where-Object Path -Like "$PSScriptRoot\dist\*" |
+    Get-Process |
+        Where-Object { $_.Path -like "$PSScriptRoot\dist\*" -and $_.Name -ne 'mini-dock-settings' } |
         Wait-Process -Timeout 5
 }
 

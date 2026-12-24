@@ -129,6 +129,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 仓库里的示例能用() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+        let found = scan(Path::new(root), false);
+        assert_eq!(found.len(), std::fs::read_dir(root).unwrap().count());
+    }
+
+    #[test]
     fn 只认自己文件夹里的程序() {
         let root = std::env::temp_dir().join(format!("mini-dock-plugins-{}", std::process::id()));
         let add = |name: &str, command: &str, order: i32| {
