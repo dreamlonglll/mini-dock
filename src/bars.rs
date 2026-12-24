@@ -7,14 +7,14 @@ use windows::{
         Graphics::Gdi::{
             CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
             GetWindowRgnBox, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-            RGN_ERROR, RGN_OR, SetWindowRgn,
+            OffsetRgn, RGN_ERROR, RGN_OR, SetWindowRgn,
         },
         UI::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
-                EnumWindows, FindWindowExW, GWL_EXSTYLE, GetShellWindow, GetWindowLongPtrW,
-                GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
-                WINDOW_EX_STYLE, WS_EX_TOPMOST,
+                EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetShellWindow,
+                GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
+                IsWindowVisible, WINDOW_EX_STYLE, WS_EX_TOPMOST,
             },
         },
     },
@@ -54,11 +54,48 @@ pub fn find() -> Vec<HWND> {
     found
 }
 
+/// 看窗口类名认出是不是任务栏。
+pub fn is_bar(window: HWND) -> bool {
+    let mut name = [0; 32];
+    // SAFETY: 只读查询，最多写满 name
+    let length = unsafe { GetClassNameW(window, &mut name) } as usize;
+    let name = String::from_utf16_lossy(&name[..length]);
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&name.as_str())
+}
+
+/// 任务栏在屏幕上占的那一条。
+///
+/// 系统偶尔会把窗口临时往上拉高几百像素，任务栏还在最下面，多出来的不算。
 pub fn rect(bar: HWND) -> RECT {
+    let (rect, info) = (window(bar), monitor(bar));
+    // 屏幕底部留给任务栏的高度。自动隐藏时不留，为 0
+    let reserved = info.rcMonitor.bottom - info.rcWork.bottom;
+    let grown = rect.bottom == info.rcMonitor.bottom && reserved < rect.bottom - rect.top;
+    if grown && reserved > 0 {
+        let top = rect.bottom - reserved;
+        return RECT { top, ..rect };
+    }
+    rect
+}
+
+/// 整个窗口。
+fn window(bar: HWND) -> RECT {
     let mut rect = RECT::default();
     // SAFETY: 只写入一个 RECT，窗口没了就留空
     let _ = unsafe { GetWindowRect(bar, &mut rect) };
     rect
+}
+
+fn monitor(bar: HWND) -> MONITORINFO {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info.cbSize 已设好，失败时保持为空
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info);
+    }
+    info
 }
 
 pub fn scale(bar: HWND) -> f32 {
@@ -68,18 +105,10 @@ pub fn scale(bar: HWND) -> f32 {
 
 /// 任务栏完整地露在屏幕上。自动隐藏收起来的、被别的程序藏掉的都不算。
 pub fn is_shown(bar: HWND) -> bool {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: info.cbSize 已设好
-    let known = unsafe {
-        IsWindowVisible(bar).as_bool()
-            && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut info)
-                .as_bool()
-    };
-    let (rect, screen) = (rect(bar), info.rcMonitor);
-    known && rect.top >= screen.top && rect.bottom <= screen.bottom
+    let (rect, screen) = (rect(bar), monitor(bar).rcMonitor);
+    // SAFETY: 只读查询
+    let visible = unsafe { IsWindowVisible(bar) }.as_bool();
+    visible && rect.top >= screen.top && rect.bottom <= screen.bottom
 }
 
 /// 别的程序压在任务栏上的小窗口（网速、CPU 监视之类），各占着屏幕上从左到右的哪一段。
@@ -100,7 +129,7 @@ pub fn widgets(bar: RECT) -> Vec<(i32, i32)> {
             if !style.contains(WS_EX_TOPMOST) || !IsWindowVisible(window).as_bool() {
                 return true.into();
             }
-            let (bar, own) = (search.bar, rect(window));
+            let (bar, own) = (search.bar, self::window(window));
             let (width, whole) = (own.right - own.left, bar.right - bar.left);
             let inside = own.left >= bar.left
                 && own.right <= bar.right
@@ -135,8 +164,8 @@ fn is_cloaked(window: HWND) -> bool {
     cloaked != 0
 }
 
-/// 只留下 `shapes` 这几块（窗口内的物理像素）。返回裁完之后的外框，用来以后核对有没有被人改掉。
-pub fn clip(bar: HWND, shapes: &[RECT], radius: i32) -> Option<RECT> {
+/// 只留下 `shapes` 这几块，坐标以 `rect` 的左上角为原点。返回裁完之后的外框，用来以后核对有没有被人改掉。
+pub fn clip(bar: HWND, rect: RECT, shapes: &[RECT], radius: i32) -> Option<RECT> {
     // SAFETY: 都是自己建的区域；交给系统之后归系统所有，没交成的自己删
     unsafe {
         // 对方卡死时，裁剪会跟着一起等
@@ -152,13 +181,16 @@ pub fn clip(bar: HWND, shapes: &[RECT], radius: i32) -> Option<RECT> {
             CombineRgn(Some(whole), Some(whole), Some(part), RGN_OR);
             let _ = DeleteObject(part.into());
         }
+        // 窗口可能比任务栏高
+        let window = window(bar);
+        OffsetRgn(whole, rect.left - window.left, rect.top - window.top);
         apply(bar, whole).then(|| region(bar)).flatten()
     }
 }
 
 /// 恢复原样。系统给任务栏设的就是一整条矩形，不是没有。
 pub fn restore(bar: HWND) {
-    let rect = rect(bar);
+    let rect = window(bar);
     // SAFETY: 同上
     unsafe {
         let whole = CreateRectRgn(0, 0, rect.right - rect.left, rect.bottom - rect.top);
@@ -177,10 +209,17 @@ unsafe fn apply(bar: HWND, region: HRGN) -> bool {
     }
 }
 
-/// 现在裁成了多大的外框，没有裁剪时为空。
+/// 现在裁成了多大的外框（屏幕坐标），没有裁剪时为空。
+///
+/// 用屏幕坐标，窗口拉高时系统自己把裁剪跟着挪了就不用管，没挪才看得出来。
 pub fn region(bar: HWND) -> Option<RECT> {
-    let mut rect = RECT::default();
+    let (mut region, window) = (RECT::default(), window(bar));
     // SAFETY: 只写入一个 RECT
-    let kind = unsafe { GetWindowRgnBox(bar, &mut rect) };
-    (kind != RGN_ERROR).then_some(rect)
+    let kind = unsafe { GetWindowRgnBox(bar, &mut region) };
+    (kind != RGN_ERROR).then_some(RECT {
+        left: region.left + window.left,
+        top: region.top + window.top,
+        right: region.right + window.left,
+        bottom: region.bottom + window.top,
+    })
 }

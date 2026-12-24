@@ -1,0 +1,9 @@
+{
+  "id": "cpu",
+  "name": "CPU",
+  "description": "处理器使用率，和任务管理器一致",
+  "command": "mini-dock-cpu.exe",
+  "color": "#3B82F6",
+  "widest": "100%",
+  "order": 10
+}

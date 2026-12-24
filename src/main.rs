@@ -1,16 +1,19 @@
 //! 给 Windows 11 原生任务栏换皮肤：裁成悬浮的圆角小岛，加上描边、投影和底色。
 //!
 //! 不注入资源管理器，任务栏的功能全是系统自己的，退出就恢复原样。被强行结束时由守护进程恢复。
+//!
+//! 托盘旁边还可以有一段小岛，显示插件给的数据。插件都是单独的程序，见 [`plugins`]。
 
 #![windows_subsystem = "windows"]
 
 mod bars;
-mod config;
 mod layout;
 mod menu;
 mod motion;
+mod plugins;
 mod scan;
 mod skin;
+mod tiles;
 
 use std::{
     cell::RefCell,
@@ -20,6 +23,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use mini_dock_core::{
+    HOST, RELOAD,
+    config::{self, Base, Config},
+    startup,
+};
 use windows::{
     UI::{
         Color,
@@ -41,24 +49,26 @@ use windows::{
             },
         },
         UI::{
-            Accessibility::{HWINEVENTHOOK, SetWinEventHook},
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::*,
         },
     },
-    core::{PCWSTR, Result, w},
+    core::{Result, w},
 };
 
-use config::{Base, Config};
 use menu::{Choice, TrayIcon};
+use plugins::Plugins;
 use scan::Scanner;
 use skin::{Look, Skin};
+use tiles::Painter;
 
-const HOST: PCWSTR = w!("MiniDockSkinHost");
 /// 任务栏上的按钮有变化
 const SCANNED: u32 = WM_APP + 1;
 /// 托盘图标上的鼠标操作
 const TRAY: u32 = WM_APP + 2;
+/// 插件有新数据
+const FED: u32 = WM_APP + 4;
 /// 退出时张开回到整条，最多等这么久
 const FAREWELL: Duration = Duration::from_millis(600);
 
@@ -66,8 +76,13 @@ const FAREWELL: Duration = Duration::from_millis(600);
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
     Scanned,
+    Fed,
+    /// 配置文件被设置窗口改了
+    Reloaded,
     /// 窗口有开关或移动，次序可能变了
     Stirred,
+    /// 任务栏自己的窗口变了大小或位置
+    Shifted,
     /// 系统的明暗或强调色变了
     Themed,
     /// 资源管理器重启了
@@ -179,18 +194,22 @@ fn run() -> Result<()> {
     }
 
     let host = window.0 as isize;
-    let config = Config::load();
+    let tell = move |message| {
+        // SAFETY: 只是投递消息，窗口没了就失败
+        let _ = unsafe { PostMessageW(Some(HWND(host as _)), message, WPARAM(0), LPARAM(0)) };
+    };
     let mut app = App {
         window,
-        look: look(config),
+        look: look(Config::load()),
         compositor: Compositor::new()?,
-        scanner: Scanner::start(move || {
-            // SAFETY: 只是投递消息，窗口没了就失败
-            let _ = unsafe { PostMessageW(Some(HWND(host as _)), SCANNED, WPARAM(0), LPARAM(0)) };
-        }),
+        scanner: Scanner::start(move || tell(SCANNED)),
+        plugins: Plugins::new(move || tell(FED)),
+        painter: None,
         skins: Vec::new(),
         tray: TrayIcon::new(window, TRAY)?,
+        watch: watch_bars(),
     };
+    app.plugins.apply(&app.look.config);
     hook();
     app.run();
     Ok(())
@@ -201,8 +220,13 @@ struct App {
     look: Look,
     compositor: Compositor,
     scanner: Scanner,
+    plugins: Plugins,
+    /// 用到了才建，没有插件就不占显存
+    painter: Option<Painter>,
     skins: Vec<Skin>,
     tray: TrayIcon,
+    /// 盯着资源管理器的那个钩子，它重启后要换
+    watch: HWINEVENTHOOK,
 }
 
 impl App {
@@ -246,22 +270,39 @@ impl App {
     fn handle(&mut self, event: Event) -> bool {
         match event {
             Event::Scanned => self.follow(),
+            Event::Fed => self.fill(),
+            Event::Reloaded => {
+                let config = Config::load();
+                self.plugins.apply(&config);
+                self.restyle(config);
+            }
+            Event::Shifted => self.check(),
             Event::Stirred => {
                 self.scanner.nudge();
                 self.check();
             }
-            Event::Themed => self.restyle(self.look.config),
+            Event::Themed => self.restyle(self.look.config.clone()),
             Event::Reborn => {
                 self.skins.clear();
+                // SAFETY: 旧的钩子由自己建
+                let _ = unsafe { UnhookWinEvent(self.watch) };
+                self.watch = watch_bars();
                 self.tray.show();
                 self.scanner.nudge();
             }
-            Event::Menu => match menu::ask(self.window, self.look.config) {
+            Event::Menu => match menu::ask(self.window, &self.look.config) {
                 Ok(Some(Choice::Config(config))) => {
-                    config.save();
+                    if let Err(error) = config.save() {
+                        log(format_args!("存不了设置：{error}"));
+                    }
                     self.restyle(config);
                 }
-                Ok(Some(Choice::Startup)) => report("设置开机启动", menu::toggle_startup()),
+                Ok(Some(Choice::Settings)) => open_settings(),
+                Ok(Some(Choice::Startup)) => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        report("设置开机启动", startup::set(!startup::is_on(), &exe));
+                    }
+                }
                 Ok(Some(Choice::Quit)) => return false,
                 Ok(None) => {}
                 Err(error) => log(format_args!("弹不出菜单：{error}")),
@@ -274,6 +315,7 @@ impl App {
     /// 让各条任务栏的皮肤跟上最新读到的位置。
     fn follow(&mut self) {
         let scans = self.scanner.latest();
+        let mut stale = false;
         self.skins
             .retain(|skin| scans.iter().any(|scan| scan.bar == skin.bar.0 as isize));
         for scan in &scans {
@@ -282,15 +324,49 @@ impl App {
                 .iter_mut()
                 .find(|skin| skin.bar.0 as isize == scan.bar);
             if let Some(skin) = known {
-                report("跟上任务栏", skin.follow(scan));
+                match skin.follow(scan) {
+                    Ok(resized) => stale |= resized,
+                    Err(error) => log(format_args!("跟上任务栏失败：{error}")),
+                }
             } else if !scan.buttons.is_empty() {
                 match Skin::new(scan, self.look.clone(), &self.compositor) {
-                    Ok(skin) => self.skins.push(skin),
+                    Ok(skin) => {
+                        self.skins.push(skin);
+                        stale = true;
+                    }
                     Err(error) => log(format_args!("给任务栏换皮肤失败：{error}")),
                 }
             }
         }
+        if stale {
+            self.fill();
+        }
         self.check();
+    }
+
+    /// 重画插件的内容。
+    fn fill(&mut self) {
+        let (tiles, scans) = (self.plugins.tiles(), self.scanner.latest());
+        // 显卡驱动重置之后第一次会失败，重建一套再来
+        for _ in 0..2 {
+            if self.painter.is_none() && !tiles.is_empty() {
+                match Painter::new(&self.compositor) {
+                    Ok(painter) => self.painter = Some(painter),
+                    Err(error) => return log(format_args!("画不了插件：{error}")),
+                }
+            }
+            let painter = self.painter.as_ref();
+            let done = self.skins.iter_mut().try_for_each(|skin| {
+                let scan = scans.iter().find(|scan| scan.bar == skin.bar.0 as isize);
+                skin.fill(painter, &tiles, scan)
+            });
+            let Err(error) = done else {
+                return;
+            };
+            log(format_args!("画插件失败：{error}"));
+            self.painter = None;
+            self.skins.iter_mut().for_each(Skin::forget);
+        }
     }
 
     fn check(&mut self) {
@@ -306,6 +382,7 @@ impl App {
             let scan = scans.iter().find(|scan| scan.bar == skin.bar.0 as isize);
             report("换样式", skin.restyle(self.look.clone(), scan));
         }
+        self.fill();
         self.check();
     }
 
@@ -319,6 +396,15 @@ impl App {
         self.skins.clear();
         // SAFETY: 自己的窗口
         let _ = unsafe { DestroyWindow(self.window) };
+    }
+}
+
+/// 设置窗口是单独的程序，已经开着的话它会自己换到前台。
+fn open_settings() {
+    let program = std::env::current_exe().map(|exe| exe.with_file_name("mini-dock-settings.exe"));
+    let opened = program.and_then(|program| std::process::Command::new(program).spawn());
+    if let Err(error) = opened {
+        log(format_args!("打不开设置窗口：{error}"));
     }
 }
 
@@ -420,6 +506,8 @@ extern "system" fn procedure(
     let reborn = *REBORN.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
     match message {
         SCANNED => push(Event::Scanned),
+        FED => push(Event::Fed),
+        RELOAD => push(Event::Reloaded),
         TRAY => {
             let action = lparam.0 as u32 & 0xFFFF;
             if action == WM_CONTEXTMENU || action == WM_LBUTTONUP {
@@ -442,9 +530,30 @@ extern "system" fn procedure(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+const FLAGS: u32 = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+
+/// 留意任务栏自己的大小和位置。这种事件非常多，所以只盯资源管理器。
+fn watch_bars() -> HWINEVENTHOOK {
+    extern "system" fn shifted(
+        _: HWINEVENTHOOK,
+        _: u32,
+        window: HWND,
+        object: i32,
+        child: i32,
+        _: u32,
+        _: u32,
+    ) {
+        if object == OBJID_WINDOW.0 && child == 0 && bars::is_bar(window) {
+            push(Event::Shifted);
+        }
+    }
+    let (event, process) = (EVENT_OBJECT_LOCATIONCHANGE, bars::explorer());
+    // SAFETY: 回调由本线程的消息循环派发
+    unsafe { SetWinEventHook(event, event, None, Some(shifted), process, 0, FLAGS) }
+}
+
 /// 留意窗口的开关和切换：应用图标会增减，前后次序也会变。
 fn hook() {
-    const FLAGS: u32 = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     // SAFETY: 回调由本线程的消息循环派发，和进程一样长命
     unsafe {
         for (first, last, process) in [

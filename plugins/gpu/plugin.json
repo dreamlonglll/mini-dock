@@ -1,0 +1,9 @@
+{
+  "id": "gpu",
+  "name": "GPU",
+  "description": "显卡使用率，可以指定看哪一块",
+  "command": "mini-dock-gpu.exe",
+  "color": "#A855F7",
+  "widest": "100%",
+  "order": 20
+}

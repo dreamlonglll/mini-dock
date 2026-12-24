@@ -1,0 +1,9 @@
+{
+  "id": "memory",
+  "name": "内存",
+  "description": "物理内存使用率",
+  "command": "mini-dock-memory.exe",
+  "color": "#F59E0B",
+  "widest": "100%",
+  "order": 30
+}

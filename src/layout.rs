@@ -6,6 +6,8 @@
 const GAP: f32 = 24.0;
 /// 小岛比里面的按钮左右各宽出多少
 const PAD: f32 = 6.0;
+/// 插件那一段离左右邻居多远
+const SPACE: f32 = 8.0;
 /// 离屏幕左右两边至少多远
 pub const MARGIN: f32 = 6.0;
 /// 离任务栏上下两边多远
@@ -34,6 +36,7 @@ pub enum Kind {
     Tray,
     /// 小组件之类的，从左往右编号
     Side(u8),
+    Plugins,
     /// 不分段，整条一个
     Whole,
 }
@@ -45,8 +48,41 @@ pub struct Island {
     pub right: f32,
 }
 
-/// 一个按钮都没有时返回空：多半是读不到，调用方要让任务栏保持原样，不能把它裁没了。
-pub fn islands(buttons: &[Button], width: i32, scale: f32, split: bool) -> Vec<Island> {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Layout {
+    /// 从左到右。空的多半是读不到按钮，调用方要让任务栏保持原样，不能把它裁没了
+    pub islands: Vec<Island>,
+    /// 插件的内容放在哪里。分段时它自己是一段小岛，整条时就直接写在上面
+    pub slot: Option<(f32, f32)>,
+}
+
+/// `need` 是插件的内容要多宽，没有插件时为 0。
+pub fn plan(buttons: &[Button], width: i32, scale: f32, split: bool, need: f32) -> Layout {
+    let slot = slot(&islands(buttons, width, scale, true), width, scale, need);
+    let mut islands = islands(buttons, width, scale, split);
+    if let (true, Some((left, right))) = (split, slot) {
+        let after = islands.partition_point(|island| island.left < left);
+        let kind = Kind::Plugins;
+        islands.insert(after, Island { kind, left, right });
+    }
+    Layout { islands, slot }
+}
+
+/// 从右往左第一个放得下的空当，靠右放，平时就是紧挨着托盘。
+fn slot(islands: &[Island], width: i32, scale: f32, need: f32) -> Option<(f32, f32)> {
+    if islands.is_empty() || need <= 0.0 {
+        return None;
+    }
+    let (near, far) = (MARGIN * scale, width as f32 - MARGIN * scale);
+    let space = SPACE * scale;
+    let starts = std::iter::once(near).chain(islands.iter().map(|i| i.right + space));
+    let ends = islands.iter().map(|i| i.left - space);
+    let gaps = starts.zip(ends.chain(std::iter::once(far)));
+    let (_, right) = gaps.filter(|(left, right)| right - left >= need).last()?;
+    Some((right - need, right))
+}
+
+fn islands(buttons: &[Button], width: i32, scale: f32, split: bool) -> Vec<Island> {
     if buttons.is_empty() {
         return Vec::new();
     }
@@ -189,6 +225,31 @@ mod tests {
     fn 读不到按钮就不裁() {
         assert!(islands(&[], 2560, 1.0, true).is_empty());
         assert!(islands(&[], 2560, 1.0, false).is_empty());
+    }
+
+    #[test]
+    fn 插件挨着托盘_放不下就换地方() {
+        let got = plan(&primary(), 2560, 1.0, true, 300.0);
+        let kinds: Vec<Kind> = got.islands.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, [Kind::Main, Kind::Plugins, Kind::Tray]);
+        assert_eq!(got.slot, Some((1771.0, 2071.0)));
+
+        // 右边只剩 1405 到 2071，放不下就去左边
+        let wide = plan(&primary(), 2560, 1.0, true, 700.0);
+        assert_eq!(wide.slot, Some((456.0, 1156.0)));
+        assert_eq!(wide.islands[0].kind, Kind::Plugins);
+        // 哪里都放不下就不显示
+        let none = plan(&primary(), 2560, 1.0, true, 1200.0);
+        assert_eq!((none.slot, none.islands.len()), (None, 2));
+    }
+
+    #[test]
+    fn 整条模式下插件不单独成段() {
+        let got = plan(&primary(), 2560, 1.0, false, 300.0);
+        assert_eq!(got.slot, Some((1771.0, 2071.0)));
+        assert_eq!(got.islands.len(), 1);
+        assert_eq!(plan(&primary(), 2560, 1.0, false, 0.0).slot, None);
+        assert_eq!(plan(&[], 2560, 1.0, true, 300.0), Layout::default());
     }
 
     #[test]

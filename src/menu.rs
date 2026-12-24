@@ -1,15 +1,15 @@
-//! 托盘图标和它的右键菜单，设置都在这里改。
+//! 托盘图标和它的右键菜单。常用的在这里直接改，全部的在设置窗口里。
 
+use mini_dock_core::{
+    config::{Base, Config, Corner},
+    startup,
+};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
             DeleteObject,
-        },
-        System::Registry::{
-            HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-            RegSetKeyValueW,
         },
         UI::{
             Shell::{
@@ -19,18 +19,15 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, PCWSTR, Result, w},
+    core::{HSTRING, Result, w},
 };
 
-use crate::config::{Base, Config, Corner};
-
-const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const NAME: PCWSTR = w!("mini-dock");
-
 /// 菜单里选了什么。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Choice {
     Config(Config),
+    /// 打开设置窗口
+    Settings,
     Startup,
     Quit,
 }
@@ -147,14 +144,24 @@ fn draw_icon() -> Result<HICON> {
 }
 
 /// 在鼠标那里弹出菜单，等用户选完。
-pub fn ask(window: HWND, config: Config) -> Result<Option<Choice>> {
+pub fn ask(window: HWND, config: &Config) -> Result<Option<Choice>> {
     let with = |change: fn(&mut Config)| {
-        let mut config = config;
+        let mut config = config.clone();
         change(&mut config);
         Choice::Config(config)
     };
-    let corner = |corner| Choice::Config(Config { corner, ..config });
-    let base = |base| Choice::Config(Config { base, ..config });
+    let corner = |corner| {
+        Choice::Config(Config {
+            corner,
+            ..config.clone()
+        })
+    };
+    let base = |base| {
+        Choice::Config(Config {
+            base,
+            ..config.clone()
+        })
+    };
     type Item = Option<(&'static str, bool, Choice)>;
     let corners: [Item; 3] = [
         Some((
@@ -176,11 +183,12 @@ pub fn ask(window: HWND, config: Config) -> Result<Option<Choice>> {
         Some(("日落", config.base == Base::Sunset, base(Base::Sunset))),
         Some(("海洋", config.base == Base::Ocean, base(Base::Ocean))),
     ];
-    let tail: [Item; 6] = [
+    let tail: [Item; 7] = [
         Some(("描边高光", config.rim, with(|c| c.rim = !c.rim))),
         Some(("投影", config.shadow, with(|c| c.shadow = !c.shadow))),
         None,
-        Some(("开机自动启动", starts_with_windows(), Choice::Startup)),
+        Some(("开机自动启动", startup::is_on(), Choice::Startup)),
+        Some(("插件和设置…", false, Choice::Settings)),
         None,
         Some(("退出并恢复任务栏", false, Choice::Quit)),
     ];
@@ -199,7 +207,7 @@ pub fn ask(window: HWND, config: Config) -> Result<Option<Choice>> {
                     AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
                     continue;
                 };
-                choices.push(*choice);
+                choices.push(choice.clone());
                 let flags = if *checked { MF_CHECKED } else { MF_UNCHECKED };
                 AppendMenuW(
                     menu,
@@ -229,41 +237,7 @@ pub fn ask(window: HWND, config: Config) -> Result<Option<Choice>> {
             Ok::<_, windows::core::Error>(picked.0 as usize)
         })();
         let _ = DestroyMenu(menu);
-        Ok(picked?
-            .checked_sub(1)
-            .and_then(|index| choices.get(index).copied()))
-    }
-}
-
-fn starts_with_windows() -> bool {
-    // SAFETY: 只问有没有，不取内容
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN,
-            NAME,
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            None,
-        )
-    }
-    .is_ok()
-}
-
-pub fn toggle_startup() -> Result<()> {
-    // SAFETY: 字符串以零结尾，长度按字节算，含结尾的零
-    unsafe {
-        if starts_with_windows() {
-            return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME).ok();
-        }
-        let Ok(exe) = std::env::current_exe() else {
-            return Ok(());
-        };
-        let mut command: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().collect();
-        command.push(0);
-        let size = (command.len() * 2) as u32;
-        let data = Some(command.as_ptr().cast());
-        RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, data, size).ok()
+        let index = picked?.checked_sub(1);
+        Ok(index.and_then(|index| choices.into_iter().nth(index)))
     }
 }

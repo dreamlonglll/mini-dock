@@ -1,0 +1,9 @@
+{
+  "id": "network",
+  "name": "网速",
+  "description": "上行和下行速度，只统计选中的那块网卡",
+  "command": "mini-dock-network.exe",
+  "color": "#10B981",
+  "widest": "↓ 88.8 MB/s",
+  "order": 40
+}

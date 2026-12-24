@@ -1,0 +1,9 @@
+[package]
+name = "mini-dock-cpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mini-dock-plugin = { path = "../../crates/plugin", features = ["pdh"] }
+
