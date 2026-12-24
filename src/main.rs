@@ -81,7 +81,7 @@ enum Event {
     Reloaded,
     /// 窗口有开关或移动，次序可能变了
     Stirred,
-    /// 任务栏自己的窗口变了大小或位置
+    /// 任务栏自己的窗口变了大小或位置，或者桌面上窗口的前后次序变了
     Shifted,
     /// 系统的明暗或强调色变了
     Themed,
@@ -563,6 +563,25 @@ fn hook() {
         ] {
             SetWinEventHook(first, last, None, Some(stirred), process, 0, FLAGS);
         }
+        let event = EVENT_OBJECT_REORDER;
+        SetWinEventHook(event, event, None, Some(reordered), 0, 0, FLAGS);
+    }
+}
+
+/// 点一下任务栏，它就会升到装饰上面，把插件的内容盖住。这时不一定有窗口开关或切换，只有这个事件会来。
+extern "system" fn reordered(
+    _: HWINEVENTHOOK,
+    _: u32,
+    window: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    // 窗口里面的子窗口换次序也会发，只看顶层的
+    // SAFETY: 没有参数
+    if window == unsafe { GetDesktopWindow() } {
+        push(Event::Shifted);
     }
 }
 

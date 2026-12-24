@@ -12,7 +12,14 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $built = 'target\release'
 # 正在运行的程序覆盖不了，先让它退出，任务栏会恢复原样
-if (Test-Path dist\mini-dock.exe) { & dist\mini-dock.exe --quit | Out-Null }
+if (Test-Path dist\mini-dock.exe) {
+    & dist\mini-dock.exe --quit | Out-Null
+    # 窗口没了之后，守护进程和插件还要一小会儿才结束，那之前文件都占着
+    $names = 'mini-dock', 'mini-dock-cpu', 'mini-dock-gpu', 'mini-dock-memory', 'mini-dock-network'
+    Get-Process $names -ErrorAction SilentlyContinue |
+        Where-Object Path -Like "$PSScriptRoot\dist\*" |
+        Wait-Process -Timeout 5
+}
 
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item "$built\mini-dock.exe", "$built\mini-dock-settings.exe" dist
